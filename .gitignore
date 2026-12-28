@@ -1,0 +1,81 @@
+#自行添加
+debug_ocr/
+debug/
+data/save_backups/
+CLAUDE.md
+logs/
+*.json
+!data/affix_catalog.json
+!data/build_requirements.json
+!data/default_presets.json
+!data/official_relics.json
+!data/vessels.json
+*.backup
+nr.cmd
+
+# --- Python 核心 ---
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- 虚拟环境 (Virtual Environments) ---
+# 常用的虚拟环境文件夹名称
+venv/
+env/
+.env/
+.venv/
+venv.bak/
+
+# --- 发布的构建文件 (Distribution / Build) ---
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+
+# --- 单元测试与覆盖率 (Unit Test / Coverage) ---
+.tox/
+.nox/
+.coverage
+htmlcov/
+.pytest_cache/
+
+# --- IDE 配置 (编辑器生成的文件夹) ---
+# VS Code
+.vscode/
+# PyCharm
+.idea/
+# claude
+.claude/
+
+# --- Jupyter Notebook (如果你使用的话) ---
+.ipynb_checkpoints
+
+# --- 环境变量文件 (安全起见，不要提交) ---
+.env
+.env.local
+
+# --- 操作系统生成的文件 ---
+.DS_Store
+Thumbs.db
+data/presets.json
+data/relic_history.jsonl
+data/relic_inventory.sqlite3
+data/settings.json
+data/relic_inventory.sqlite3-*
+data/screening_defaults/
+*.sl2
+*.sl2.bak
+*.co2
+*.log
+*.zip
+.hermes/
+/tests/
+/test_*.py
+/docs/
+/PR_REPORT*.md
+
+# Local review/build artifacts
+dist_*/
+.pytest_tmp*/
+review_diff_ui.txt

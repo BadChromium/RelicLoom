@@ -1,0 +1,93 @@
+Relic Loom 1.0.0 · 遗物工坊
+Copyright and source information / 版权与源码获取
+
+Relic Loom is an independently maintained modification of NRrelics 3.1.2
+by limbic07 and contributors. The original authors retain their copyrights.
+Relic Loom changes by BadChromium and contributors, 2026-12-28: grouped
+rules, separate screening and loadout presets, foreground startup and
+navigation, transaction checks, packaging, and project identification.
+Thanks to the NRrelics authors and contributors. This is not an official
+NRrelics or game release.
+
+  Original project: https://github.com/limbic07/NRrelics/tree/3.1.2
+  Earlier community version: https://github.com/BadChromium/NRrelics/tree/loom-v1.0.0
+  Relic Loom: https://github.com/BadChromium/RelicLoom
+  Corresponding source: https://github.com/BadChromium/RelicLoom/archive/refs/tags/v1.0.0.zip
+
+Relic Loom is free software: you may redistribute it and/or modify it under
+version 3 of the GNU General Public License (GPL-3.0-only). It is provided
+WITHOUT ANY WARRANTY, including the implied warranties of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See LICENSE. This statement concerns
+this distribution, not the licensing of unrelated repositories. Third-party
+works retain their respective copyrights, notices and license terms.
+
+本发行版采用 GNU GPL 第 3 版。完整许可见 LICENSE。源码与构建说明可在上述
+版本链接中获取。下列数据与依赖保留各自的版权及许可，不能据此推断上游整个
+项目的许可。Windows 发行包还在 _internal/licenses/ 及各组件目录中保留许可文本。
+
+Data and recognition models
+---------------------------
+* Attribute catalogue: ip1259, Elden-Ring-Nightreign-Legal-Relic-Generator.
+  The parameter snapshot and GPLv3 text are in data/affix_parameters/.
+  https://github.com/ip1259/Elden-Ring-Nightreign-Legal-Relic-Generator/tree/aee6cba271501f95633fb662a6736cd6de2bae54
+  Conflict categories reference slavone's parser:
+  https://github.com/slavone/nighreign_relic_calculator/blob/3cc38a5cdfd37865e7888064251d156d5abd5825/parse_relics.mjs
+* Read-only save parsing and reference tables: alfizari and contributors,
+  Elden-Ring-Nightreign-Save-Editor. Copyright (c) 2024 Ahmed.
+  See data/relic_validation/LICENSE-MIT.txt and the corresponding tables.
+  https://github.com/alfizari/Elden-Ring-Nightreign-Save-Editor/tree/0d2ad1494c372098e689c23159656df70ff2d76d
+* PP-OCR models by PaddleOCR, distributed in ONNX form by RapidAI.
+  The Windows app uses PP-OCRv6_rec_small.onnx. Model catalogue:
+  https://github.com/RapidAI/RapidOCR/blob/v3.9.2/python/rapidocr/default_models.yaml
+  https://github.com/PaddlePaddle/PaddleOCR
+  https://github.com/RapidAI/RapidOCR/tree/v3.9.2
+
+Runtime components and corresponding sources
+--------------------------------------------
+Use the Windows x64 build instructions in README.md, requirements-build.txt
+and NRrelic_Bot.spec. Source for each version below is available at the
+listed locations. The Windows ZIP bundles runtime components, not the game,
+player saves or Steam credentials. Data paths above are under _internal/
+in the Windows package. Do not remove bundled notices when redistributing.
+
+* Python 3.11.15, Python Software Foundation and contributors:
+  https://www.python.org/ftp/python/3.11.15/Python-3.11.15.tar.xz
+* Qt 6.8.3 and Qt for Python (PySide6, Shiboken6), The Qt Company Ltd.
+  and contributors. Qt libraries and plugins are separate shared libraries.
+  Applicable GNU GPL v3 / LGPL v3 and individual third-party terms apply.
+  The corresponding Qt and Qt for Python sources, including build scripts:
+  https://download.qt.io/archive/qt/6.8/6.8.3/single/qt-everywhere-src-6.8.3.tar.xz
+  https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.8.3-src/pyside-setup-everywhere-src-6.8.3.tar.xz
+  https://doc.qt.io/qt-6.8/licenses-used-in-qt.html
+* PySide6-Fluent-Widgets 1.11.3 (GPLv3) and PySideSix-Frameless-Window
+  0.8.2 (LGPLv3), zhiyiYo and contributors:
+  https://files.pythonhosted.org/packages/source/P/PySide6-Fluent-Widgets/pyside6_fluent_widgets-1.11.3.tar.gz
+  https://files.pythonhosted.org/packages/source/P/PySideSix-Frameless-Window/pysidesix_frameless_window-0.8.2.tar.gz
+* MouseInfo 0.1.3 (GPLv3 or later), Al Sweigart:
+  https://files.pythonhosted.org/packages/source/M/MouseInfo/MouseInfo-0.1.3.tar.gz
+* Shapely 2.2.0 (BSD) and its GEOS 3.14.1 shared libraries (LGPL):
+  https://files.pythonhosted.org/packages/source/s/shapely/shapely-2.2.0.tar.gz
+  https://download.osgeo.org/geos/geos-3.14.1.tar.bz2
+* certifi and tqdm include components made available under the Mozilla
+  Public License 2.0. Source distributions:
+  https://files.pythonhosted.org/packages/source/c/certifi/certifi-2026.11.20.tar.gz
+  https://files.pythonhosted.org/packages/source/t/tqdm/tqdm-4.70.2.tar.gz
+* PyInstaller 6.22.3: GPL with the PyInstaller bootloader exception.
+  https://files.pythonhosted.org/packages/source/p/pyinstaller/pyinstaller-6.22.3.tar.gz
+* Image processing, OCR and optimization use RapidOCR, ONNX Runtime,
+  OpenCV, Pillow, NumPy and SciPy. Other bundled libraries include the
+  OpenSSL libraries from Python and cryptography. See the package notices
+  and the pinned distribution names and versions in requirements-build.txt.
+  https://github.com/microsoft/onnxruntime/tree/v1.32.0
+  https://github.com/opencv/opencv/tree/4.14.0
+  https://files.pythonhosted.org/packages/source/o/opencv-python/opencv_python-4.14.0.94.tar.gz
+  https://files.pythonhosted.org/packages/source/p/pillow/pillow-13.0.0.tar.gz
+  https://files.pythonhosted.org/packages/source/n/numpy/numpy-2.4.6.tar.gz
+  https://files.pythonhosted.org/packages/source/s/scipy/scipy-1.17.1.tar.gz
+  https://github.com/openssl/openssl/tree/openssl-3.5.6
+  https://github.com/openssl/openssl/tree/openssl-4.1.1
+
+Shared libraries supplied under the LGPL can be replaced with compatible
+modified versions. Nothing in the application notices restricts modification
+or reverse engineering for debugging those modifications. If a source link
+stops working, please report it at https://github.com/BadChromium/RelicLoom/issues.
