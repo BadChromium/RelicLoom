@@ -13,7 +13,7 @@ from qfluentwidgets import (CardWidget, PrimaryPushButton, PushButton,
                            ComboBox, MessageBox, InfoBar, InfoBarPosition)
 
 from core.utils.storage import write_json
-from ui.task_guard import can_start, page_settings, set_task_ready, task_settings, write_failed, writes_data
+from ui.task_guard import can_start, page_settings, set_task_ready, task_notice, task_settings, write_failed, writes_data
 from core.preset_manager import commit_dedicated, set_all_active, PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
 from core.relic_scoring import normalize_scoring
 from ui.components.logger_widget import LoggerWidget
@@ -157,6 +157,7 @@ class PageShop(QWidget):
     def update_settings(self, settings: dict):
         """外部更新设置（由设置页面信号触发）"""
         self.settings = settings
+        self.risk_info.setText(task_notice(settings))
         if self.shop_thread is None:
             set_task_ready(self, self.ocr_engine is not None and self.stop_retry_btn.isHidden())
         self._update_stop_condition_ui()
@@ -181,7 +182,12 @@ class PageShop(QWidget):
         # 标题
         title = QLabel("商店筛选")
         title.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        layout.addWidget(title)
+        header = QHBoxLayout()
+        header.addWidget(title)
+        header.addStretch()
+        self.risk_info = QLabel(task_notice(self.settings))
+        header.addWidget(self.risk_info)
+        layout.addLayout(header)
 
         self.stop_retry_btn = PushButton("F11 停止键不可用，已禁止启动。释放 F11 后点此重新注册")
         self.stop_retry_btn.hide()
@@ -752,6 +758,7 @@ class PageShop(QWidget):
         settings = task_settings(self)
         if settings is None:
             return
+        self.risk_info.setText(task_notice(settings))
         self.settings = settings
         if self.shop_automation:
             self.shop_automation.settings = self.settings
@@ -900,6 +907,7 @@ class PageShop(QWidget):
             return
         messages = {
             "perfect_relic": ("发现完美遗物，已保留并停止购买", "SUCCESS"),
+            "protected_relic": ("有保底或未能确认的遗物，已停止购买，未自动回档。", "WARNING"),
             "manual": ("购买已手动停止", "WARNING"),
             "completed": ("购买已完成", "SUCCESS"),
             "error": ("购买异常停止，请检查日志", "ERROR"),

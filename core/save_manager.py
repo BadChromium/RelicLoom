@@ -264,18 +264,21 @@ class SaveManager:
         if (backup_name + '.sl2').casefold() == self.SL_FILENAME:
             return False, '此名称保留给商店自动回滚点，请使用其他名称'
         backup_dir = os.path.join(self.BACKUP_DIR, steam_id)
-        os.makedirs(backup_dir, exist_ok=True)
-
         backup_path = os.path.join(backup_dir, f"{backup_name}.sl2")
-        if os.path.exists(backup_path):
-            return False, f"已存在同名备份: {backup_name}"
-
         temp_save = None
         try:
-            temp_save = self._temporary_path(backup_dir)
-            shutil.copy2(save_path, temp_save)
-            os.replace(temp_save, backup_path)
-            temp_save = None
+            os.makedirs(backup_dir, exist_ok=True)
+            if os.path.lexists(backup_path):
+                return False, f"已存在同名备份: {backup_name}"
+            state = self._file_state(save_path)
+            digest = self._digest(save_path)
+            temp_save = self._checked_copy(save_path, backup_dir, state, digest)
+            # 手动备份与商店回滚点不同。即使核对时有同名文件出现，也绝不覆盖。
+            if os.name == 'nt':
+                os.rename(temp_save, backup_path)
+                temp_save = None
+            else:
+                os.link(temp_save, backup_path)
             return True, f"备份成功: {backup_name}"
         except Exception as e:
             return False, f"备份失败: {e}"

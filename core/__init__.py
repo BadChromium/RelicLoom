@@ -3,6 +3,7 @@
 # 不在顶层导入 OCREngine，避免启动时加载 cnocr 等重型库
 # OCREngine 将在后台线程中按需导入
 
+__version__ = '1.1.0'
 __all__ = ['OCREngine']
 
 def __getattr__(name):

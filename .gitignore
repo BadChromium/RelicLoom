@@ -8,6 +8,9 @@ logs/
 !data/affix_catalog.json
 !data/build_requirements.json
 !data/default_presets.json
+!data/default_screening_presets.json
+!data/default_shop_presets.json
+!data/preset_migration_v3.json
 !data/official_relics.json
 !data/vessels.json
 *.backup

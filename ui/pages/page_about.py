@@ -80,10 +80,11 @@ class AboutPage(QWidget):
         github_title.setStyleSheet("font-size: 12pt; font-weight: bold;")
         github_layout.addWidget(github_title)
 
+        license_ref = 'community' if '-' in APP_VERSION else f'v{APP_VERSION}'
         for caption, url in (
             ("Relic Loom · BadChromium/RelicLoom", "https://github.com/BadChromium/RelicLoom"),
             ("上游项目 · limbic07/NRrelics 3.1.2", "https://github.com/limbic07/NRrelics/tree/3.1.2"),
-            ("许可协议 · GNU GPL v3", f"https://github.com/BadChromium/RelicLoom/blob/v{APP_VERSION}/LICENSE"),
+            ("许可协议 · GNU GPL v3", f"https://github.com/BadChromium/RelicLoom/blob/{license_ref}/LICENSE"),
         ):
             link = QLabel(f'<a href="{url}">{caption}</a>')
             link.setOpenExternalLinks(True)

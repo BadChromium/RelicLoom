@@ -2,7 +2,7 @@
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QLineEdit, QCheckBox, QGroupBox, QPushButton, QFileDialog,
-                               QScrollArea, QSpinBox, QComboBox, QMessageBox)
+                               QScrollArea, QSpinBox, QComboBox, QMessageBox, QDialog, QPlainTextEdit)
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QFont
 from qfluentwidgets import (CardWidget, SwitchButton, LineEdit,
@@ -16,6 +16,7 @@ from core.utils.storage import write_json
 from ui.task_guard import load_settings_file, write_failed
 from core.utils import get_user_data_path, get_resource_path
 from core.relic_scoring import normalize_scoring
+from ui.score_grades import POSITIVE_GRADES, NEGATIVE_GRADES
 
 
 
@@ -64,6 +65,8 @@ class SettingsPage(QWidget):
         # 通用设置
         general_group = self._create_general_settings()
         layout.addWidget(general_group)
+
+        layout.addWidget(self._create_pair_settings())
 
         # 仓库清理设置
         repo_group = self._create_repo_settings()
@@ -196,6 +199,19 @@ class SettingsPage(QWidget):
         self._show_game_path(path)
         self._auto_save_settings()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_grade_display()
+
+    def _refresh_grade_display(self):
+        # 仅旧版分级库有可供对照的卡片等级，独立筛选库不使用这个开关。
+        window = self.window()
+        managers = (getattr(window, 'shop_preset_manager', None),
+                    getattr(window, 'repo_preset_manager', None))
+        visible = not all(getattr(m, 'screening_only', False) is True for m in managers)
+        self.grade_display_label.setVisible(visible)
+        self.scoring_switch.setVisible(visible)
+
     def _create_scoring_settings(self) -> CardWidget:
         card = CardWidget()
         layout = QVBoxLayout(card)
@@ -206,7 +222,8 @@ class SettingsPage(QWidget):
         layout.addWidget(title)
 
         enabled_row = QHBoxLayout()
-        enabled_row.addWidget(QLabel("在预设卡片上显示配装等级"))
+        self.grade_display_label = QLabel("在旧版分级预设卡片上显示配装等级（仅供对照）")
+        enabled_row.addWidget(self.grade_display_label)
         self.scoring_switch = SwitchButton()
         self.scoring_switch.setChecked(self.scoring_config["enabled"])
         self.scoring_switch.checkedChanged.connect(self._auto_save_settings)
@@ -216,12 +233,8 @@ class SettingsPage(QWidget):
         layout.addWidget(QLabel("配装分数不改变自动筛选。商店、仓库按原生正面词条数、必须组与黑名单例外判定。"))
 
         self.score_inputs = {}
-        positive_labels = (("positive", "core", "重要"),
-                           ("positive", "secondary", "次要"),
-                           ("positive", "bonus", "锦上添花"))
-        negative_labels = (("negative", "unacceptable", "不可接受"),
-                           ("negative", "harmful", "很伤"),
-                           ("negative", "negligible", "几乎无负面"))
+        positive_labels = tuple(("positive", *grade) for grade in POSITIVE_GRADES)
+        negative_labels = tuple(("negative", *grade) for grade in NEGATIVE_GRADES)
         for mode, display in (("normal", "普通遗物"), ("deepnight", "深夜遗物")):
             layout.addWidget(QLabel(display))
             labels = positive_labels + (negative_labels if mode == "deepnight" else ())
@@ -252,8 +265,7 @@ class SettingsPage(QWidget):
         self.negative_combo.currentIndexChanged.connect(self._show_negative_tier)
         neg_row.addWidget(self.negative_combo)
         self.negative_tier_combo = QComboBox()
-        for tier, label in (("unacceptable", "不可接受"),
-                            ("harmful", "很伤"), ("negligible", "几乎无负面")):
+        for tier, label in NEGATIVE_GRADES:
             self.negative_tier_combo.addItem(label, tier)
         self.negative_tier_combo.currentIndexChanged.connect(self._change_negative_tier)
         neg_row.addWidget(self.negative_tier_combo)
@@ -292,6 +304,76 @@ class SettingsPage(QWidget):
             field.setValue(self.scoring_config[mode][sign][key])
             field.blockSignals(False)
         self._show_negative_tier()
+
+    def _create_pair_settings(self):
+        card = CardWidget()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 16)
+        row = QHBoxLayout()
+        title = QLabel('角色组合保底')
+        title.setStyleSheet('font-size: 16pt; font-weight: bold;')
+        row.addWidget(title)
+        self.protect_pairs_switch = SwitchButton()
+        self.protect_pairs_switch.setChecked(self.settings.get('protect_role_pairs') is not False)
+        self.protect_pairs_switch.checkedChanged.connect(self._auto_save_settings)
+        row.addWidget(self.protect_pairs_switch)
+        row.addStretch()
+        self.pairs_button = PushButton('查看保底组合')
+        self.pairs_button.clicked.connect(self._show_pairs)
+        row.addWidget(self.pairs_button)
+        layout.addLayout(row)
+        note = QLabel('仓库和商店共用。未达预设要求时，同一件遗物命中保底组合就不卖、不取消收藏。'
+                      '保底不会增加合格数，也不会自动收藏。关闭后仍执行原有预设和识别保护。')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        return card
+
+    def _show_pairs(self):
+        from core.retention import RULES
+        dialog = QDialog(self)
+        dialog.setWindowTitle('角色组合保底 · 仓库与商店')
+        dialog.resize(760, 520)
+        layout = QVBoxLayout(dialog)
+        filters = QHBoxLayout()
+        hero = QComboBox()
+        hero.addItems(['全部角色', *dict.fromkeys(rule.hero for rule in RULES)])
+        filters.addWidget(hero)
+        count = QLabel()
+        filters.addWidget(count)
+        filters.addStretch()
+        layout.addLayout(filters)
+        help_text = QLabel('同一件遗物要同时具备角色词条和下列任一搭配，等级须相符。'
+                           '不要求启用对应流派。仍遵守当前黑名单，只有明确写出的组合例外。')
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        layout.addWidget(text, 1)
+
+        def show_rules():
+            lines, total = [], 0
+            for rule in RULES:
+                if hero.currentIndex() and hero.currentText() != rule.hero:
+                    continue
+                mode = '普通' if rule.mode == 'normal' else '深夜'
+                lines.append(f'{mode} · {rule.title}　{rule.anchor}')
+                lines.append('搭配：' + '　或　'.join(rule.partners))
+                for name in rule.partners:
+                    exception = rule.exception_for(name)
+                    if exception:
+                        lines.append(f'仅搭配「{name}」时可豁免「{exception}」，其他黑名单仍生效。')
+                lines.append('')
+                total += len(rule.partners)
+            count.setText(f'{total} 种搭配')
+            text.setPlainText('\n'.join(lines))
+
+        hero.currentIndexChanged.connect(show_rules)
+        show_rules()
+        close = PushButton('关闭')
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignRight)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _create_repo_settings(self) -> CardWidget:
         """创建仓库清理设置组"""
@@ -394,7 +476,7 @@ class SettingsPage(QWidget):
         card_layout.addLayout(sl_mode_layout)
 
         sl_mode_desc = QLabel("开启后商店筛选的「停止暗痕」将替换为「停止合格遗物数量」，\n"
-                             "暗痕不足时自动退出到标题画面恢复存档继续购买，直到达到目标数量")
+                             "暗痕不足时自动回档继续购买；若有保底或识别不确定的遗物，则停止购买，不自动回档。")
         sl_mode_desc.setFont(QFont("Segoe UI", 8))
         sl_mode_desc.setStyleSheet("color: gray;")
         sl_mode_desc.setWordWrap(True)
@@ -422,6 +504,22 @@ class SettingsPage(QWidget):
         debug_title = QLabel("运行调试")
         debug_title.setStyleSheet("font-size: 11pt; font-weight: 600;")
         card_layout.addWidget(debug_title)
+
+        screenshot_row = QHBoxLayout()
+        screenshot_row.addWidget(QLabel("异常停止时保存游戏截图："))
+        self.error_screenshot_switch = SwitchButton()
+        self.error_screenshot_switch.setChecked(self.settings.get("error_screenshot", True) is True)
+        self.error_screenshot_switch.checkedChanged.connect(self._auto_save_settings)
+        screenshot_row.addWidget(self.error_screenshot_switch)
+        screenshot_row.addStretch()
+        card_layout.addLayout(screenshot_row)
+        screenshot_desc = QLabel(
+            "仓库清理或商店筛选异常停止时，默认保存诊断日志和最多三张游戏截图。仅保存在本机，可从「日志」导出诊断包。"
+            "分享前请检查昵称、叠加窗口和自定义预设名。关闭后仅保存日志；下次任务生效，与下方 OCR 调试模式独立。")
+        screenshot_desc.setWordWrap(True)
+        screenshot_desc.setFont(QFont("Segoe UI", 8))
+        screenshot_desc.setStyleSheet("color: gray;")
+        card_layout.addWidget(screenshot_desc)
 
         navigation_layout = QHBoxLayout()
         navigation_layout.addWidget(QLabel("仓库清理实验识别:"))
@@ -633,6 +731,7 @@ class SettingsPage(QWidget):
             refresh = getattr(self.window(), "_on_presets_changed", None)
             if callable(refresh):
                 refresh(scope)
+            self._refresh_grade_display()
             self._preset_success("导入成功", f"{title}预设已导入并生效")
         except OSError as exc:
             write_failed(self, exc)
@@ -659,6 +758,7 @@ class SettingsPage(QWidget):
     def _default_settings(self) -> dict:
         """默认设置"""
         return {
+            "protect_role_pairs": True,
             "allow_operate_favorited": False,
             "require_double_valid": True,
             "shop_require_double_valid": True,
@@ -667,6 +767,7 @@ class SettingsPage(QWidget):
             "steam_path": "",
             "experimental_repo_navigation": True,
             "experimental_relative_brightness": False,
+            "error_screenshot": True,
             "ocr_debug": False,
             "timing_debug": False,
             "check_relic_id_consistency": False,
@@ -684,6 +785,7 @@ class SettingsPage(QWidget):
             **self.settings,
             "timing_debug": self.timing_debug_switch.isChecked(),
             "check_relic_id_consistency": self.check_relic_id_switch.isChecked(),
+            "protect_role_pairs": self.protect_pairs_switch.isChecked(),
             "allow_operate_favorited": self.allow_favorited_switch.isChecked(),
             "require_double_valid": not self.require_double_switch.isChecked(),
             "shop_require_double_valid": not self.shop_require_double_switch.isChecked(),
@@ -692,6 +794,8 @@ class SettingsPage(QWidget):
             "steam_path": self.steam_path_input.text(),
             "experimental_repo_navigation": self.navigation_experiment_switch.isChecked() if hasattr(self, "navigation_experiment_switch") else self.settings.get("experimental_repo_navigation", True),
             "experimental_relative_brightness": self.relative_brightness_switch.isChecked() if hasattr(self, "relative_brightness_switch") else self.settings.get("experimental_relative_brightness", False),
+            "error_screenshot": (self.error_screenshot_switch.isChecked() if hasattr(self, "error_screenshot_switch")
+                                 else self.settings.get("error_screenshot", True) is True),
             "ocr_debug": self.ocr_debug_switch.isChecked() if hasattr(self, 'ocr_debug_switch') else self.settings.get("ocr_debug", False),
             "template_threshold": self._get_threshold_value(),
             "sl_mode_enabled": self.sl_mode_switch.isChecked() if hasattr(self, 'sl_mode_switch') else self.settings.get("sl_mode_enabled", False),
@@ -777,4 +881,3 @@ class SettingsPage(QWidget):
         description.setWordWrap(True)
         card_layout.addWidget(description)
         return card
-

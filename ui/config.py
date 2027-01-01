@@ -3,8 +3,9 @@
 from PySide6.QtCore import QSize
 import sys
 
+from core import __version__ as APP_VERSION
+
 APP_NAME = "Relic Loom"
-APP_VERSION = "1.0.0"
 
 # 导航栏配置
 NAVIGATION_CONFIG = {

@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCombo
     QListWidget, QListWidgetItem, QDialogButtonBox, QTextBrowser, QTableWidget,
     QTableWidgetItem, QMessageBox, QStyleOptionViewItem)
 from qfluentwidgets import PushButton, PrimaryPushButton, isDarkTheme
-from core.loadout_metrics import equivalence_key, dominates, pareto_rows, SURVIVAL_SCENARIOS
+from core.loadout_metrics import equivalence_key, dominates, pareto_rows, SURVIVAL_KEYS
+from ui.dialogs.loadout_goal_dialog import headline, risk_lines
 
 
 RICH_TEXT_ROLE = Qt.UserRole + 1
@@ -112,12 +113,19 @@ class ResultModel(QAbstractTableModel):
         self.metrics = metrics
         self.rows = []
         self.damage_index = 0
-        self.columns = ['score'] + list(range(min(3, len(metrics.scenarios)))) + list(metrics.survival_scenarios) + ['functions','negatives','detail']
+        n = 2 if getattr(metrics, 'combat', None) else 3
+        show = [k for k in metrics.survival_scenarios if not k.startswith('stable_type_')]
+        self.columns = ['score'] + list(range(min(n, len(metrics.scenarios)))) + show + ['functions','negatives','detail']
         self.baseline = None
         self.checked = set()
         self.temp = tempfile.TemporaryDirectory(prefix='nrrelic-results-')
         self.db = sqlite3.connect(str(Path(self.temp.name) / 'results.sqlite'))
         self.cleanup = weakref.finalize(self, self._cleanup, self.db, self.temp)
+        # This connection belongs only to this dialog's disposable result
+        # cache. Keep rollback for a failed prune without forcing a disk
+        # flush per streamed row. Never change the inventory connection.
+        if self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal':
+            self.db.execute('PRAGMA synchronous=NORMAL')
         self.db.execute('CREATE TABLE results (id INTEGER PRIMARY KEY, signature TEXT, payload TEXT)')
         self.db.execute('CREATE INDEX signatures ON results(signature)')
         self.signatures = {}
@@ -126,8 +134,9 @@ class ResultModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()): return len(self.columns)
     def title(self, key):
         if isinstance(key, int): return self.metrics.scenarios[key][0].replace('／','\n').replace('无指定目标状态','无指定\n目标状态') + ('\n差值 / 百分点' if self.baseline is not None else '\n增幅 %')
-        if key in SURVIVAL_SCENARIOS:
-            return self.metrics.survival_scenarios[key][0].replace('／','\n') + ('\n差值 / 百分点' if self.baseline is not None else '\n增幅 %')
+        if key in SURVIVAL_KEYS:
+            suffix = '\n%' if key in ('mean_guard', 'key_survival', 'mean_survival') else '\n增幅 %'
+            return self.metrics.survival_scenarios[key][0].replace('／','\n') + ('\n差值 / 百分点' if self.baseline is not None else suffix)
         return {'score':'综合评分\n勾选对比',
                 'functions':'功能词条差异' if self.baseline is not None else '功能性词条',
                 'negatives':'负面词条差异' if self.baseline is not None else '有效负面词条','detail':'查看详情'}[key]
@@ -137,10 +146,10 @@ class ResultModel(QAbstractTableModel):
 
     def number(self, row, key):
         item=self.rows[row]; m=item['metrics']
-        value=item['score'] if key=='score' else m['damage'][key] if isinstance(key,int) else m['survival'][key] if key in SURVIVAL_SCENARIOS else m.get(key,0)
+        value=item['score'] if key=='score' else m['damage'][key] if isinstance(key,int) else m['survival'][key] if key in SURVIVAL_KEYS else m.get(key,0)
         if self.baseline is not None and key not in ('score','detail'):
             base=self.rows[self.baseline]['metrics']
-            value-=base['damage'][key] if isinstance(key,int) else base['survival'][key] if key in SURVIVAL_SCENARIOS else base[key]
+            value-=base['damage'][key] if isinstance(key,int) else base['survival'][key] if key in SURVIVAL_KEYS else base[key]
         return value
 
     def terms(self,row,key):
@@ -188,12 +197,12 @@ class ResultModel(QAbstractTableModel):
         if not index.isValid(): return None
         key=self.columns[index.column()]; row=index.row()
         if role==Qt.CheckStateRole and index.column()==0:return Qt.Checked if row in self.checked else Qt.Unchecked
-        if role==Qt.TextAlignmentRole and (isinstance(key,int) or key in SURVIVAL_SCENARIOS or key=='score'):
+        if role==Qt.TextAlignmentRole and (isinstance(key,int) or key in SURVIVAL_KEYS or key=='score'):
             return Qt.AlignCenter
         if role==Qt.BackgroundRole and row==self.baseline:return QBrush(QColor('#244c54' if isDarkTheme() else '#dff3f5'))
         if role == Qt.ToolTipRole:
-            if key=='negatives':return '按负面等级判定，包含“几乎无负面”的词条；改为正面等级后才不计入。差异按具体词条和数量比较。'
-            if key in SURVIVAL_SCENARIOS:return '按实际装备的生命上限和对应减伤计算；蓝泪仅在流派有效时生成场景和计算。不扣除负面词条造成的抗伤损失。'
+            if key=='negatives':return '按 C、D、E 三个负面等级判定，包含 C 级词条；改为正面等级后才不计入。差异按具体词条和数量比较。'
+            if key in SURVIVAL_KEYS:return '稳定等效血量不计随机免伤和临时窗口。双击查看易伤、关键一击与平均承伤。' if 'risk' in self.rows[row]['metrics'] else '按实际装备的生命上限和对应减伤计算；蓝泪仅在流派有效时生成场景和计算。不扣除负面词条造成的抗伤损失。'
             pending = self.rows[index.row()]['metrics']['pending']
             return ('未计入数值（换算规则待确认）：\n' + '\n'.join(pending)) if pending else '按有效词条计算；不代表游戏中的实际伤害。'
         if role == Qt.UserRole: return self.number(row,key)
@@ -203,7 +212,7 @@ class ResultModel(QAbstractTableModel):
             if key=='detail': return '查看详情 ›'
             if key in ('functions','negatives') and self.baseline is not None:return self.difference(row,key)
             value=self.number(row,key)
-            if isinstance(key,int) or key in SURVIVAL_SCENARIOS:return f'{value:+.1f}' if self.baseline is not None else f'{value:.1f}%'
+            if isinstance(key,int) or key in SURVIVAL_KEYS:return f'{value:+.1f}' if self.baseline is not None else f'{value:.1f}%'
             return str(value)+('　基准' if key=='score' and row==self.baseline else '')
 
     def append(self, solutions):
@@ -262,11 +271,14 @@ class ResultModel(QAbstractTableModel):
 class ResultFilter(QSortFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.bounds = [(float('-inf'), float('inf'))] * 4
+        self._unbounded = [(float('-inf'), float('inf'))] * 4
+        self.bounds = self._unbounded.copy()
         self.column_bounds = {}
         self.setSortRole(Qt.UserRole)
 
     def filterAcceptsRow(self, row, parent):
+        if not self.column_bounds and self.bounds == self._unbounded:
+            return True
         values = self.sourceModel().values(row)[1:5]
         return (all(lo <= round(value, 1) <= hi for value, (lo, hi) in zip(values, self.bounds)) and
                 all(lo<=round(self.sourceModel().number(row,key),1)<=hi for key,(lo,hi) in self.column_bounds.items()))
@@ -396,7 +408,13 @@ class DeepResultsDialog(QDialog):
         self.model = ResultModel(metrics, self)
         self.proxy = ResultFilter(self); self.proxy.setSourceModel(self.model)
         layout = QVBoxLayout(self)
+        self.goal_summary = QLabel()
+        self.goal_summary.setWordWrap(True)
+        self.goal_summary.setStyleSheet('font-size:11pt; font-weight:bold;')
+        self.goal_summary.hide()
+        layout.addWidget(self.goal_summary)
         self.status = QLabel('后台搜索中；可以先筛选、排序和查看已有结果。')
+        self.status.setWordWrap(True)
         layout.addWidget(self.status)
         toolbar=QHBoxLayout()
         scenes=PushButton('选择伤害/抗伤列'); scenes.clicked.connect(self._choose_scenarios)
@@ -464,8 +482,8 @@ class DeepResultsDialog(QDialog):
         numeric=max(104,fm.horizontalAdvance('差值 / 百分点')+16)
         score=max(104,fm.horizontalAdvance('100　基准')+40)
         detail=max(110,fm.horizontalAdvance('查看详情')+32)
-        fixed=score+detail+numeric*sum(isinstance(k,int) or k in SURVIVAL_SCENARIOS for k in self.model.columns)
-        text_width=max(145,(self.table.viewport().width()-fixed)//2)
+        fixed=score+detail+numeric*sum(isinstance(k,int) or k in SURVIVAL_KEYS for k in self.model.columns)
+        text_width=max(116,(self.table.viewport().width()-fixed)//2)
         if not hasattr(self,'difference_delegate'):self.difference_delegate=DifferenceDelegate(self.table)
         for col,key in enumerate(self.model.columns):
             self.table.setItemDelegateForColumn(col,None)
@@ -498,7 +516,7 @@ class DeepResultsDialog(QDialog):
     def _choose_scenarios(self):
         dialog=QDialog(self);dialog.setWindowTitle('选择伤害/抗伤列');dialog.resize(820,620)
         layout=result_dialog_layout(dialog)
-        layout.addWidget(QLabel('勾选要显示的伤害与抗伤场景，可同时选择多项。蓝泪仅在流派有效时提供。'))
+        layout.addWidget(QLabel('勾选要显示的伤害与抗伤场景，可同时选择多项。隐藏列不改变求解目标。'))
         choices=QListWidget();choices.setWordWrap(True)
         scenes=[(i,label) for i,(label,_) in enumerate(self.model.metrics.scenarios)] + [(k,label) for k,(label,_) in self.model.metrics.survival_scenarios.items()]
         for key,label in scenes:
@@ -593,16 +611,25 @@ class DeepResultsDialog(QDialog):
         row=self.proxy.mapToSource(index).row();key=self.model.columns[index.column()]
         if key=='detail':self._details(index.row());return
         solution=self.model.solution(row);m=self.model.rows[row]['metrics']
+        def numeric_lines(values):
+            if 'factors' in values:
+                if isinstance(key, int):
+                    return [f'{name}：×{rate:.6g}' for name, rate in values['factors'][key]] or ['无已计入的乘区（×1）']
+                return risk_lines(values['risk'])
+            scopes = (self.model.metrics.scenarios if isinstance(key, int)
+                      else self.model.metrics.survival_scenarios)[key][1]
+            return [f'{name}：{value*100:g}%' for name, tag, value in values['active_effects'] if tag in scopes]
         lines=[]
         if key=='score':
             for relic in solution['relics']:
                 lines.extend(f'{name}：{points:+d} 分' for name,points in relic.get('affix_points',{}).items() if points)
                 if relic.get('official_adjustment'):lines.append(f"官方遗物整体修正：{relic['official_adjustment']:+d} 分")
+            if m.get('risk', {}).get('bonus'):
+                lines.append(f"注：上述易伤分数已含红安定联动 +{m['risk']['bonus']} 分，不重复累加。")
         elif key in ('functions','negatives'):
             lines=[name+(f' ×{count}' if count>1 else '') for name,count in self.model.terms(row,key).items()]
         else:
-            scopes=self.model.metrics.scenarios[key][1] if isinstance(key,int) else SURVIVAL_SCENARIOS[key][1]
-            lines=[f'{name}：{value*100:g}%' for name,tag,value in m['active_effects'] if tag in scopes]
+            lines=numeric_lines(m)
         if not lines:lines=['没有对应的有效词条。']
         sections=[('当前方案 · 有效词条',[escape(line) for line in lines])]
         if self.model.baseline is not None and key!='score':
@@ -613,9 +640,9 @@ class DeepResultsDialog(QDialog):
                 caption=f'{delta:+.1f} 个百分点'
                 differences=[change_html(caption,delta>0) if abs(delta)>1e-8 else '与基准相同（0.0 个百分点）']
             sections.append((f'相对基准 · 方案 {self.model.baseline+1}',differences))
-            if isinstance(key,int) or key in SURVIVAL_SCENARIOS:
+            if isinstance(key,int) or key in SURVIVAL_KEYS:
                 base=self.model.rows[self.model.baseline]['metrics']
-                sections.append(('基准方案对应词条',[escape(f'{name}：{value*100:g}%') for name,tag,value in base['active_effects'] if tag in scopes] or ['没有对应的有效词条。']))
+                sections.append(('基准方案对应词条',[escape(line) for line in numeric_lines(base)] or ['没有对应的有效词条。']))
         if m['pending']:sections.append(('尚未计入数值',[escape(name) for name in m['pending']]))
         dialog=QDialog(self);dialog.setWindowTitle(f'方案 {row+1} · '+self.model.title(key).replace('\n','／'));dialog.resize(860,620)
         layout=result_dialog_layout(dialog)
@@ -669,7 +696,7 @@ class DeepResultsDialog(QDialog):
                     table.setItem(i,0,QTableWidgetItem(label))
                     base=values[column-1]
                     for j,value in enumerate(values,1):
-                        numeric=isinstance(key,int) or key in SURVIVAL_SCENARIOS
+                        numeric=isinstance(key,int) or key in SURVIVAL_KEYS
                         caption=f'{value:.1f}%' if numeric else str(value)
                         delta=value-base
                         description=(f'{delta:+.1f} 个百分点' if numeric else f'{delta:+g}'+(' 项' if key in ('functions','negatives') else ' 分'))
@@ -692,6 +719,9 @@ class DeepResultsDialog(QDialog):
         return dialog
 
     def append(self, result):
+        if result.get('peak_damage') is not None or result.get('min_score') is not None and 'min_ratio' in result:
+            self.goal_summary.setText(headline(result) + '　' + result.get('scene', ''))
+            self.goal_summary.show()
         self.proxy.setDynamicSortFilter(False)
         self.model.append(result['solutions'])
         if self.prune_prefix < len(self.model.rows) and self.pruning is None and not self.live_timer.isActive():
@@ -701,6 +731,17 @@ class DeepResultsDialog(QDialog):
 
     def _refresh_results(self):
         if self.detail is not None: return
+        # The solver normally streams non-increasing scores. Avoid crossing
+        # into Python for every sort comparison after each live model reset.
+        header = self.table.horizontalHeader()
+        if (header.sortIndicatorSection() == 0 and header.sortIndicatorOrder() == Qt.DescendingOrder
+                and self.proxy.sortColumn() in (-1, 0)):
+            rows = self.model.rows
+            ordered = all(rows[i - 1]['score'] >= rows[i]['score'] for i in range(1, len(rows)))
+            if ordered and self.proxy.sortColumn() == 0:
+                self.proxy.sort(-1, Qt.AscendingOrder)
+            elif not ordered and self.proxy.sortColumn() == -1:
+                self.proxy.sort(0, Qt.DescendingOrder)
         self.proxy.setDynamicSortFilter(True)
         self.refresh_ranges()
 

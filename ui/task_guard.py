@@ -6,6 +6,11 @@ import win32con
 from qfluentwidgets import InfoBar
 
 
+def task_notice(settings):
+    state = '关' if settings.get('protect_role_pairs') is False else '开'
+    return f'交易不可撤销，请先备份。　角色组合保底：{state}（设置中查看）'
+
+
 def can_start(page):
     window = page.window()
     if getattr(window, '_closing', False) or getattr(window, '_write_blocked', False):

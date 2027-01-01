@@ -13,6 +13,8 @@ from PIL import ImageGrab
 from typing import Tuple, Optional
 from datetime import datetime
 from core.utils import log_debug
+from core.error_report import TaskLog
+from core.task_trace import trace_input
 from core.repository_navigation import NavigationError, RepositoryNavigator, RepositoryScreen
 
 
@@ -162,6 +164,8 @@ class RepositoryFilter:
         self.filtered_count = 0
         try:
             self.check_active()
+            if isinstance(log, TaskLog):
+                log.trace.bind(self, rect)
         except Exception:
             self.release_game()
             raise
@@ -173,6 +177,16 @@ class RepositoryFilter:
 
     def check_active(self):
         """截图前后及每次输入前检查；窗口移动、失焦、最小化或用户停止都要中止。"""
+        try:
+            return self._checked_client_rect()
+        except Exception as exc:
+            # 两次取图之间也会校验窗口；失去绑定时不能沿用之前的画面。
+            log = getattr(self, '_log', None)
+            if isinstance(log, TaskLog):
+                log.observe(None, reason=f'窗口校验失败：{exc}')
+            raise
+
+    def _checked_client_rect(self):
         if not self._binding or self._cancelled():
             raise NavigationError('游戏操作已停止')
         hwnd, pid, rect = self._binding
@@ -191,13 +205,16 @@ class RepositoryFilter:
     def move_pointer(self, point):
         # 重开菜单后，系统鼠标可能还在目标位置，游戏焦点却已重置。
         # 同坐标定位不会触发悬停，先在同一行/格内短移，绝不补发选择键。
+        log = getattr(self, '_log', None)
         _, _, width, _ = self.check_active()
         if max(abs(a - b) for a, b in zip(win32gui.GetCursorPos(), point)) <= 3:
             offset = point[0] + int(16 * width / self.BASE_WIDTH), point[1]
-            AutomationController.move_mouse(*offset)
+            with trace_input(log, '格内短移', kind='鼠标'):
+                AutomationController.move_mouse(*offset)
             self.assert_pointer(offset)
         self.check_active()
-        AutomationController.move_mouse(*point)
+        with trace_input(log, '悬停定位', kind='鼠标'):
+            AutomationController.move_mouse(*point)
 
     def assert_pointer(self, point):
         self.check_active()
@@ -303,6 +320,9 @@ class RepositoryFilter:
         Returns:
             BGR格式的numpy数组，如果失败则返回None
         """
+        report = getattr(self, '_log', None)
+        started = time.perf_counter()
+        valid = False
         try:
             client_coords = self.check_active() if self._binding else self._get_client_rect_screen_coords()
             if not client_coords:
@@ -315,18 +335,28 @@ class RepositoryFilter:
             screenshot = ImageGrab.grab(
                 bbox=(left, top, left + width, top + height), all_screens=True)
             if screenshot.size != (width, height):
+                if isinstance(report, TaskLog):
+                    report.note(f'截图尺寸异常：实际 {screenshot.size}，预期 {(width, height)}')
                 log_debug(f"[错误] 游戏截图尺寸异常: {screenshot.size}，预期 {(width, height)}")
                 return None
 
             image = cv2.cvtColor(np.asarray(screenshot), cv2.COLOR_RGB2BGR)
             if self._binding:
                 self.check_active()
+                if isinstance(report, TaskLog):
+                    report.observe(image, started)
+                    valid = True
             return image
         except NavigationError:
             raise
         except Exception as e:
+            if isinstance(report, TaskLog):
+                report.note(f'取图失败（{type(e).__name__}）')
             log_debug(f"[错误] 截图失败: {e}")
             return None
+        finally:
+            if not valid and isinstance(report, TaskLog):
+                report.observe(None, reason='本次未取得有效客户区画面，已丢弃旧图')
 
     def _capture_region(self, region: Tuple[int, int, int, int]) -> np.ndarray:
         """
@@ -401,9 +431,16 @@ class RepositoryFilter:
             return False
 
     def verify_sell_interface(self, image=None) -> bool:
+        report = getattr(self, '_log', None)
         try:
-            return self.read_screen(image).menu() == '卖出'
-        except NavigationError:
+            screen = self.read_screen(image)
+            page = screen.menu()
+            if page != '卖出' and isinstance(report, TaskLog) and isinstance(screen, RepositoryScreen):
+                report.note(f"卖出页复核：当前页面={page or '未识别'}，{screen.sell_check_summary()}")
+            return page == '卖出'
+        except NavigationError as exc:
+            if isinstance(report, TaskLog):
+                report.note(f'卖出页复核未完成：{exc}')
             return False
 
     def detect_relic_count(self) -> int:
@@ -485,19 +522,28 @@ class RepositoryFilter:
         """等待两次独立采集的结果一致。只读重试，期间不发送任何按键。"""
         deadline = time.monotonic() + timeout
         previous = frame = None
-        for _ in range(int(timeout * 10)):
+        log = getattr(self, '_log', None)
+        for attempt in range(int(timeout * 10)):
             self.check_active()
             screen = self.read_screen()
             value = read(screen)
             self.check_active()
             if time.monotonic() >= deadline:
+                if isinstance(log, TaskLog):
+                    log.trace.poll(screen, attempt + 1, '已到时限')
                 break
             if (value is not None and previous is not None
                     and not np.shares_memory(screen.frame, frame)
                     and (agrees(previous, value) if agrees else previous == value)):
+                if isinstance(log, TaskLog):
+                    log.trace.poll(screen, attempt + 1, '连续两帧通过')
                 return value
+            if isinstance(log, TaskLog):
+                log.trace.poll(screen, attempt + 1, '判据不符' if value is None else '等待两帧一致')
             previous, frame = value, screen.frame
             time.sleep(0.1)
+        if isinstance(log, TaskLog):
+            log.trace.event(f'只读核对超时（上限 {timeout}s）：{message}')
         raise NavigationError(message)
 
     def sale_receipt(self, count, amount, *, confirm=False, expected=None):
@@ -506,6 +552,9 @@ class RepositoryFilter:
             return value if expected is None or value == expected else None
 
         stage = '确认框' if confirm else ('待售清单' if amount else '结算结果')
+        log = getattr(self, '_log', None)
+        if isinstance(log, TaskLog):
+            log.trace.event(f'{stage} 预期筛选数量={count} 预期待售=+{amount} 预期(余额,总数)={expected}')
         return self.wait_for_evidence(read, f'无法核对{stage}的金额和库存，已停止，请检查游戏画面')
 
     def verify_first_card(self, image, cursor_box) -> bool:

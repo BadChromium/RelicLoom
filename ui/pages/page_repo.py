@@ -4,9 +4,9 @@
 """
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                               QPushButton, QComboBox, QTabWidget,
+                               QPushButton, QToolButton, QComboBox, QTabWidget,
                                QScrollArea, QFrame, QSplitter, QGroupBox, QCheckBox, QLineEdit,
-                               QTreeWidget, QTreeWidgetItem, QDialog, QApplication)
+                               QTreeWidget, QTreeWidgetItem, QDialog, QApplication, QMessageBox)
 from PySide6.QtCore import Qt, Signal, QThread, QMimeData, QPoint, QTimer
 from PySide6.QtGui import QFont, QIntValidator, QDrag, QPixmap
 import win32api
@@ -17,9 +17,10 @@ from qfluentwidgets import (CardWidget, PrimaryPushButton, PushButton,
                            isDarkTheme, BodyLabel)
 
 from core.utils.storage import write_json
-from ui.task_guard import can_start, page_settings, set_task_ready, task_settings, write_failed, writes_data
+from ui.task_guard import can_start, page_settings, set_task_ready, task_notice, task_settings, write_failed, writes_data
 from core.preset_manager import commit_dedicated, set_all_active, PresetManager, PRESET_TYPE_NORMAL_WHITELIST, PRESET_TYPE_DEEPNIGHT_WHITELIST
 from core.relic_scoring import normalize_scoring
+from ui.score_grades import TIER_NAMES
 from ui.components.logger_widget import LoggerWidget
 from core.utils import get_user_data_path
 import json
@@ -206,8 +207,7 @@ class PresetCard(CardWidget):
         if not self.score_enabled or self.preset_data.get("type") == "deepnight_blacklist":
             return affix
         tier = self.preset_data.get("affix_tiers", {}).get(affix, "secondary")
-        label = {"core": "重要", "secondary": "次要", "bonus": "锦上添花",
-                 "unacceptable": "不可接受", "harmful": "很伤", "negligible": "几乎无负面"}.get(tier, "次要")
+        label = TIER_NAMES.get(tier, TIER_NAMES["secondary"])
         return f"【{label}】{affix}"
 
     @staticmethod
@@ -218,7 +218,7 @@ class PresetCard(CardWidget):
                 rendered.append("(" + " 或 ".join(str(member) for member in group) + ")")
             else:
                 rendered.append("(" + str(group) + ")")
-        return "；".join(rendered)
+        return " 且 ".join(rendered)
 
     def _init_ui(self):
         """初始化UI"""
@@ -234,7 +234,8 @@ class PresetCard(CardWidget):
         top_layout.setSpacing(8)
 
         # 展开/折叠按钮
-        self.expand_btn = QPushButton("▶" if not self.is_expanded else "▼")
+        self.expand_btn = QToolButton()
+        self._update_expand_button()
         self.expand_btn.setFixedSize(20, 20)
         self.expand_btn.clicked.connect(self._toggle_expand)
         top_layout.addWidget(self.expand_btn)
@@ -251,6 +252,7 @@ class PresetCard(CardWidget):
         name_font.setBold(True)
         name_label.setFont(name_font)
         name_label.setTextFormat(Qt.PlainText)
+        name_label.setWordWrap(True)
         info_layout.addWidget(name_label)
 
         # 词条数量
@@ -261,6 +263,7 @@ class PresetCard(CardWidget):
         self._count_label = QLabel(count_text)
         self._count_label.setStyleSheet("color: #888; font-size: 10pt;")
         self._theme_labels.append(self._count_label)
+        self._count_label.setWordWrap(True)
         info_layout.addWidget(self._count_label)
         rules = ["必须：" + self._group_summary(groups)] if groups else []
         if self.preset_data.get('blacklist_exceptions'):
@@ -270,10 +273,8 @@ class PresetCard(CardWidget):
             self._requirements_label.setWordWrap(True)
             self._requirements_label.setTextFormat(Qt.PlainText)
             self._requirements_label.setStyleSheet("color: #b06a00; font-size: 9pt;")
-            info_layout.addWidget(self._requirements_label)
 
-        top_layout.addLayout(info_layout)
-        top_layout.addStretch()
+        top_layout.addLayout(info_layout, 1)
 
         # 按钮
         if not self.is_general:
@@ -299,6 +300,9 @@ class PresetCard(CardWidget):
             top_layout.addWidget(delete_btn)
 
         main_layout.addLayout(top_layout)
+        if rules:
+            # 在按钮下使用整行宽度，长必选组不再将编辑和删除挤出视口。
+            main_layout.addWidget(self._requirements_label)
 
         # 词条列表（可展开）
         self.affixes_widget = QWidget()
@@ -357,11 +361,8 @@ class PresetCard(CardWidget):
                 self._affixes_layout.addWidget(label)
 
         if self.score_enabled:
-            tier_names = {"core": "重要", "secondary": "次要", "bonus": "锦上添花",
-                          "unacceptable": "不可接受", "harmful": "很伤",
-                          "negligible": "几乎无负面"}
             for affix, tier in self.preset_data.get("negative_tiers", {}).items():
-                label = QLabel(f"• 【{tier_names.get(tier, tier)}】{affix}")
+                label = QLabel(f"• 【{TIER_NAMES.get(tier, tier)}】{affix}")
                 label.setWordWrap(True)
                 self._affix_labels.append(label)
                 self._theme_labels.append(label)
@@ -384,13 +385,13 @@ class PresetCard(CardWidget):
         btn_hover_bg = "#3d3d3d" if dark else "#f0f0f0"
         btn_color = "#e0e0e0" if dark else "#333"
         self.expand_btn.setStyleSheet(f"""
-            QPushButton {{
+            QToolButton {{
                 border: none;
                 background: transparent;
                 font-size: 10pt;
                 color: {btn_color};
             }}
-            QPushButton:hover {{
+            QToolButton:hover {{
                 background: {btn_hover_bg};
                 border-radius: 3px;
             }}
@@ -410,12 +411,16 @@ class PresetCard(CardWidget):
             more_color = "#888888" if dark else "#999"
             self._more_label.setStyleSheet(f"color: {more_color}; font-style: italic;")
 
+    def _update_expand_button(self):
+        self.expand_btn.setArrowType(Qt.DownArrow if self.is_expanded else Qt.RightArrow)
+        self.expand_btn.setAccessibleName("收起词条" if self.is_expanded else "展开词条")
+
     def _toggle_expand(self):
         """切换展开/折叠"""
         self.is_expanded = not self.is_expanded
         if self.is_expanded and not self._affixes_populated:
             self._populate_affixes()
-        self.expand_btn.setText("▼" if self.is_expanded else "▶")
+        self._update_expand_button()
         self.affixes_widget.setVisible(self.is_expanded)
 
 def sync_preset_activation(page, mode):
@@ -512,6 +517,7 @@ class RepoPage(QWidget):
         self.relic_detector = None  # 延迟加载
         self.repo_cleaner = None  # 延迟加载
 
+        self.reservations = frozenset()
         # 清理线程
         self.cleaning_thread = None
         self._awaiting_result = False
@@ -559,7 +565,24 @@ class RepoPage(QWidget):
         # 标题
         title = QLabel("仓库清理")
         title.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        layout.addWidget(title)
+        header = QHBoxLayout()
+        header.addWidget(title)
+        header.addStretch()
+        self.risk_info = QLabel(task_notice(self.settings))
+        header.addWidget(self.risk_info)
+        layout.addLayout(header)
+
+        self.reservation_bar = QWidget(self)
+        bar = QHBoxLayout(self.reservation_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.reservation_label = QLabel()
+        self.reservation_label.setWordWrap(True)
+        bar.addWidget(self.reservation_label, 1)
+        self.clear_reservations_btn = PushButton('清空配装保护')
+        self.clear_reservations_btn.clicked.connect(self._clear_reservations)
+        bar.addWidget(self.clear_reservations_btn)
+        self.reservation_bar.hide()
+        layout.addWidget(self.reservation_bar)
 
         self.stop_retry_btn = PushButton("F11 停止键不可用，已禁止启动。释放 F11 后点此重新注册")
         self.stop_retry_btn.hide()
@@ -904,6 +927,7 @@ class RepoPage(QWidget):
 
     def update_settings(self, settings):
         self.settings = settings
+        self.risk_info.setText(task_notice(settings))
         if self.cleaning_thread is None:
             self._set_task_active(False)
         self.refresh_scoring_display(settings)
@@ -1142,6 +1166,30 @@ class RepoPage(QWidget):
         self.resume_timer.stop()
         self._resume_from_game()
 
+    def add_reservations(self, keys):
+        """An explicit, additive hold for this window. Never part of a saved preset."""
+        if self.cleaning_thread is not None:
+            raise ValueError('仓库任务还在运行，请先停止整理再加入保护。')
+        before = len(self.reservations)
+        self.reservations = self.reservations.union(keys)
+        normal = sum(mode == 'normal' for mode, _ in self.reservations)
+        deep = len(self.reservations) - normal
+        self.reservation_label.setText(
+            f'配装保护：普通 {normal} 组，深夜 {deep} 组。同词条副本一并跳过，退出软件后失效。')
+        self.reservation_bar.setVisible(bool(self.reservations))
+        return len(self.reservations) - before
+
+    def _clear_reservations(self):
+        if self.cleaning_thread is not None or not self.reservations:
+            return
+        answer = QMessageBox.question(
+            self, '清空配装保护', f'清空本次运行加入的 {len(self.reservations)} 组保护？\n'
+            '下次整理可能卖出这些遗物。不会更改游戏收藏、筛选规则或角色组合保底。',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes and self.cleaning_thread is None:
+            self.reservations = frozenset()
+            self.reservation_bar.hide()
+
     def _start_cleaning(self):
         if not can_start(self):
             return
@@ -1162,12 +1210,14 @@ class RepoPage(QWidget):
         settings = task_settings(self)
         if settings is None:
             return
+        self.risk_info.setText(task_notice(settings))
         if (win32gui.GetForegroundWindow() != int(self.window().winId())
                 and not self.repo_cleaner.game_in_foreground()):
             self._on_log("请从本工具或游戏启动仓库任务。", "WARNING")
             return
         self.settings = settings
         self.repo_cleaner.settings = self.settings
+        self.repo_cleaner.reservations = self.reservations
         self.is_manual_stop = False
         self._awaiting_result = True
         self.active_cleaning_mode = cleaning_mode
@@ -1193,6 +1243,7 @@ class RepoPage(QWidget):
 
     def _set_task_active(self, active):
         self.clear_records_btn.setEnabled(not active)
+        self.clear_reservations_btn.setEnabled(not active)
         for widget in (self.mode_combo, self.clean_mode_combo, self.max_input, self.auto_detect_checkbox):
             widget.setEnabled(not active)
         set_task_ready(self, not active and self.ocr_engine is not None and self.stop_retry_btn.isHidden())

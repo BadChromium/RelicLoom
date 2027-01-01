@@ -69,11 +69,16 @@ class RelicDetector:
         self.icon_search_ratio = 0.35
 
         # 加载模板
-        self.template_price = self._load_template("data/icon_sale_currency.png")
+        self.template_price = self.load_currency_icon()
         self.template_cup = self._load_template(icon_cup_path)
         self.template_bookmark = self._load_template(icon_bookmark_path)
 
-    def _load_template(self, path: str) -> Optional[np.ndarray]:
+    @classmethod
+    def load_currency_icon(cls) -> Optional[np.ndarray]:
+        return cls._load_template("data/icon_sale_currency.png")
+
+    @staticmethod
+    def _load_template(path: str) -> Optional[np.ndarray]:
         """加载模板图像"""
         # 处理资源路径
         abs_path = get_resource_path(path)

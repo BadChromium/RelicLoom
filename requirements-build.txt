@@ -1,4 +1,4 @@
-# Windows x64 · CPython 3.11 · Relic Loom 1.0.0
+# Windows x64 · CPython 3.11 · Relic Loom 1.1.0
 # Use the same runtime constraints as source installations, plus the release toolchain.
 -r requirements.txt
 

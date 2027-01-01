@@ -37,6 +37,9 @@ class SavePage(QWidget):
     """存档管理页面"""
 
     steam_path_selected = Signal(str)
+    go_loadout = Signal()
+    go_repo = Signal()
+    go_shop = Signal()
 
     def __init__(self):
         super().__init__()
@@ -73,28 +76,40 @@ class SavePage(QWidget):
         self.page_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         self.page_content = QWidget()
         layout = QVBoxLayout(self.page_content)
-        layout.setContentsMargins(32, 32, 32, 32)
-        layout.setSpacing(16)
+        layout.setContentsMargins(24, 16, 24, 24)
+        layout.setSpacing(12)
 
-        # 标题
         title = QLabel("存档管理")
-        title.setStyleSheet("font-size: 24pt; font-weight: bold;")
+        title.setStyleSheet("font-size: 21pt; font-weight: bold;")
         layout.addWidget(title)
+        self.guidance = QLabel("建议退出游戏后先备份并检查存档，再按流派配装。也可直接进入仓库或商店，未备份的风险由你承担。")
+        self.guidance.setWordWrap(True)
+        layout.addWidget(self.guidance)
 
-        # 用户选择卡片
-        user_card = self._create_user_card()
-        layout.addWidget(user_card)
-
-        # 当前存档信息卡片
+        layout.addWidget(self._create_user_card())
         self.save_info_card = self._create_save_info_card()
         layout.addWidget(self.save_info_card)
 
-        # 备份列表卡片
-        self.backup_card = self._create_backup_card()
-        layout.addWidget(self.backup_card, 1)
+        # 仅提供导航。保存、验证和启动任务均需用户明确操作。
+        shortcuts = QHBoxLayout()
+        self.next_pages = {}
+        for key, label, target in (("loadout", "配装优化", self.go_loadout),
+                                   ("repo", "仓库清理", self.go_repo),
+                                   ("shop", "商店购买", self.go_shop)):
+            if key != "shop":
+                shortcuts.addWidget(QLabel("建议下一步" if key == "loadout" else "也可直接前往"))
+            button = PushButton(label)
+            button.clicked.connect(lambda checked=False, signal=target: signal.emit())
+            self.next_pages[key] = button
+            shortcuts.addWidget(button)
+            if key == "loadout":
+                shortcuts.addStretch()
+        layout.addLayout(shortcuts)
 
         self.validation_card = self._create_validation_card()
         layout.addWidget(self.validation_card)
+        self.backup_card = self._create_backup_card()
+        layout.addWidget(self.backup_card, 1)
         self.page_scroll.setWidget(self.page_content)
         outer_layout.addWidget(self.page_scroll)
 
@@ -103,15 +118,11 @@ class SavePage(QWidget):
         card = CardWidget()
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(20, 20, 20, 20)
-        card_layout.setSpacing(12)
-
-        title = QLabel("Steam 用户")
-        title.setStyleSheet("font-size: 16pt; font-weight: bold;")
-        card_layout.addWidget(title)
+        card_layout.setSpacing(8)
 
         # 用户选择
         user_layout = QHBoxLayout()
-        user_label = QLabel("选择用户:")
+        user_label = QLabel("Steam 用户")
         user_label.setFixedWidth(80)
         user_layout.addWidget(user_label)
 
@@ -155,17 +166,14 @@ class SavePage(QWidget):
         title = QLabel("遗物规则检查")
         title.setStyleSheet("font-size: 16pt; font-weight: bold;")
         card_layout.addWidget(title)
-        note = QLabel("符合当前已知生成规则的遗物视为合法。只读检查存档，列出不合法和无法判定的遗物及原因。ID 一致性检查可在设置中开启。")
+        note = QLabel("仅按已知生成规则检查遗物，不改写存档，也不能证明其来源或联机安全。可在设置中开启 ID 一致性检查。")
         note.setWordWrap(True)
         card_layout.addWidget(note)
         self.validation_mode_label = QLabel("检查模式：尚未检查")
         card_layout.addWidget(self.validation_mode_label)
 
         controls = QHBoxLayout()
-        self.validate_current_btn = PushButton("验证当前存档")
-        self.validate_current_btn.clicked.connect(self._validate_current_save)
-        controls.addWidget(self.validate_current_btn)
-        self.validate_file_btn = PushButton("选择存档")
+        self.validate_file_btn = PushButton("检查其他存档")
         self.validate_file_btn.clicked.connect(self._choose_validation_file)
         controls.addWidget(self.validate_file_btn)
         controls.addStretch()
@@ -199,10 +207,15 @@ class SavePage(QWidget):
         card_layout.addWidget(self.validation_scroll)
         return card
 
-    def _validate_current_save(self):
+    def get_current_save_path(self) -> str:
+        """仅返回选定账号的路径，由调用方决定是否读取。"""
         steam_id = self._get_current_steam_id()
-        if steam_id:
-            self._start_validation(self.save_manager.get_save_path(steam_id))
+        return self.save_manager.get_save_path(steam_id) if steam_id else ''
+
+    def _validate_current_save(self):
+        path = self.get_current_save_path()
+        if path:
+            self._start_validation(path)
 
     def _choose_validation_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -213,6 +226,9 @@ class SavePage(QWidget):
     def _start_validation(self, path: str):
         if getattr(self, "_validation_thread", None) is not None:
             return
+        self._clear_validation()
+        self._discard_validation = False
+        self.page_scroll.ensureWidgetVisible(self.validation_status_label, 0, 72)
         if not os.path.isfile(path):
             self._on_validation_finished(ValidationReport(
                 ValidationStatus.UNKNOWN, reasons=("无法验证：文件不存在。",), source=path))
@@ -234,8 +250,11 @@ class SavePage(QWidget):
             self._on_validation_finished(ValidationReport(
                 ValidationStatus.UNKNOWN, reasons=(f"无法读取检查设置：{exc}",)))
             return
+        source = "当前存档" if path == self.get_current_save_path() else os.path.basename(path)
+        self.validation_mode_label.setTextFormat(Qt.PlainText)
+        self.validation_mode_label.setWordWrap(True)
         self.validation_mode_label.setText(
-            "本次检查：词条组合规则" + (" + ID 一致性" if check_id else "（ID 一致性检查关闭）"))
+            f"检查对象：{source}　·　词条组合规则" + (" + ID 一致性" if check_id else "（ID 一致性检查关闭）"))
         self._validation_worker = _ValidationWorker(path, check_id)
         self._validation_worker.moveToThread(self._validation_thread)
         self._validation_thread.started.connect(self._validation_worker.run)
@@ -257,13 +276,15 @@ class SavePage(QWidget):
         super().closeEvent(event)
 
     def _validation_done(self):
-        self.validate_current_btn.setEnabled(True)
+        self.validate_current_btn.setEnabled(self.backup_btn.isEnabled())
         self.validate_file_btn.setEnabled(True)
         self.validation_player_combo.setEnabled(self.validation_player_combo.count() > 1)
         self._validation_thread = None
         self._validation_worker = None
 
     def _on_validation_finished(self, report: ValidationReport):
+        if getattr(self, '_discard_validation', False) and getattr(self, '_validation_thread', None) is not None:
+            return
         self._validation_report = report
         self.validation_player_combo.blockSignals(True)
         self.validation_player_combo.clear()
@@ -309,12 +330,7 @@ class SavePage(QWidget):
             self.validation_status_label.setText("未检测到遗物，无法判断。")
         else:
             self.validation_status_label.setText(summary + labels[report.status] + (f"：{detail}" if detail else ""))
-        while self.validation_results_layout.count() > 1:
-            child = self.validation_results_layout.takeAt(0).widget()
-            if child is not None:
-                child.setParent(None)
-                child.deleteLater()
-        self.validation_entries.clear()
+        self._clear_validation_rows()
         names = validation_affix_names()
         by_slot = {}
         for item in report.results:
@@ -380,9 +396,9 @@ class SavePage(QWidget):
         card_layout.setContentsMargins(20, 20, 20, 20)
         card_layout.setSpacing(12)
 
-        title = QLabel("当前存档")
-        title.setStyleSheet("font-size: 16pt; font-weight: bold;")
-        card_layout.addWidget(title)
+        self.backup_summary = QLabel()
+        self.backup_summary.setWordWrap(True)
+        card_layout.addWidget(self.backup_summary)
 
         # 存档信息
         info_layout = QHBoxLayout()
@@ -404,17 +420,15 @@ class SavePage(QWidget):
         self.backup_btn.setFixedWidth(120)
         self.backup_btn.clicked.connect(self._backup_save)
         btn_layout.addWidget(self.backup_btn)
+        self.validate_current_btn = PushButton("检查遗物合法性（只读）")
+        self.validate_current_btn.clicked.connect(self._validate_current_save)
+        btn_layout.addWidget(self.validate_current_btn)
 
         self.refresh_btn = PushButton("刷新")
         self.refresh_btn.setFixedWidth(80)
         self.refresh_btn.clicked.connect(self._refresh_all)
         btn_layout.addWidget(self.refresh_btn)
 
-        for text, handler in (("打开备份文件夹", self._open_backup_folder),
-                              ("打开游戏存档文件夹", self._open_game_save_folder)):
-            button = PushButton(text)
-            button.clicked.connect(handler)
-            btn_layout.addWidget(button)
         btn_layout.addStretch()
         card_layout.addLayout(btn_layout)
 
@@ -430,7 +444,15 @@ class SavePage(QWidget):
 
         title = QLabel("备份列表")
         title.setStyleSheet("font-size: 16pt; font-weight: bold;")
-        card_layout.addWidget(title)
+        btn_layout = QHBoxLayout()
+        btn_layout.addWidget(title)
+        btn_layout.addStretch()
+        for text, handler in (("打开备份文件夹", self._open_backup_folder),
+                              ("打开游戏存档文件夹", self._open_game_save_folder)):
+            button = PushButton(text)
+            button.clicked.connect(handler)
+            btn_layout.addWidget(button)
+        card_layout.addLayout(btn_layout)
 
         # 按前六条备份的实际行高保留空间，页面不足时由外层滚动。
         # 更多备份仍可在列表内滚动，规则检查卡片不会挤压列表。
@@ -479,18 +501,40 @@ class SavePage(QWidget):
                 return data
         return ""
 
+    def _clear_validation(self):
+        # 切换账号或还原后，旧任务的迟到结果也不能显示为当前存档。
+        self._discard_validation = True
+        self._validation_report = None
+        self.validation_mode_label.setText("检查模式：尚未检查")
+        self.validation_status_label.setText("尚未验证")
+        self.validation_player_combo.clear()
+        self.validation_player_combo.addItem("全部角色", userData=None)
+        self.validation_player_combo.setEnabled(False)
+        self._clear_validation_rows()
+
+    def _clear_validation_rows(self):
+        while self.validation_results_layout.count() > 1:
+            child = self.validation_results_layout.takeAt(0).widget()
+            if child is not None:
+                child.setParent(None)
+                child.deleteLater()
+        self.validation_entries.clear()
+
     def _on_user_changed(self):
         """用户切换"""
+        self._clear_validation()
         self._refresh_save_info()
         self._refresh_backup_list()
 
     def _refresh_all(self):
         """刷新所有信息"""
+        self._clear_validation()
         self._refresh_save_info()
         self._refresh_backup_list()
 
     def _refresh_save_info(self):
         """刷新存档信息"""
+        self.validate_current_btn.setEnabled(False)
         steam_id = self._get_current_steam_id()
         if not steam_id:
             self.save_status_label.setText("存档状态: 未选择用户")
@@ -504,6 +548,7 @@ class SavePage(QWidget):
             self.save_status_label.setText(f"存档状态: 已找到 ({size_mb:.1f} MB)")
             self.save_time_label.setText(f"最后修改: {info['modified_time']}")
             self.backup_btn.setEnabled(True)
+            self.validate_current_btn.setEnabled(getattr(self, "_validation_thread", None) is None)
         else:
             self.save_status_label.setText("存档状态: 未找到存档文件")
             self.save_time_label.setText("")
@@ -518,12 +563,24 @@ class SavePage(QWidget):
                 item.widget().deleteLater()
 
         self.backup_scroll.setMinimumHeight(180)
+        self.backup_summary.setText("未选择 Steam 用户，无法查询备份。")
 
         steam_id = self._get_current_steam_id()
         if not steam_id:
             return
 
-        backups = self.save_manager.get_backups(steam_id)
+        try:
+            backups = self.save_manager.get_backups(steam_id)
+        except OSError:
+            self.backup_summary.setText("备份列表读取失败，请检查目录权限。")
+            return
+        manual = [b for b in backups if b['filename'].casefold() != SaveManager.SL_FILENAME
+                  and b['size'] > 0 and os.path.isfile(b['path']) and not os.path.islink(b['path'])]
+        if manual:
+            self.backup_summary.setText(
+                f"此账号有 {len(manual)} 份手动备份，最近修改：{manual[0]['modified_time']}。请确认包含当前进度。")
+        else:
+            self.backup_summary.setText("未找到此账号的手动备份。商店自动回滚点会更新，不能代替手动备份。")
 
         if not backups:
             no_backup_label = QLabel("暂无备份")
@@ -555,7 +612,10 @@ class SavePage(QWidget):
         row_layout.setSpacing(12)
 
         # 备份名称
-        name_label = QLabel(backup["display_name"])
+        name_label = QLabel()
+        name_label.setTextFormat(Qt.PlainText)
+        name_label.setText("商店自动回滚点（会更新）" if backup['filename'].casefold() == SaveManager.SL_FILENAME
+                           else backup["display_name"])
         name_label.setFont(QFont("Segoe UI", 10))
         name_label.setMinimumWidth(150)
         name_label.setStyleSheet(f"color: {name_color};")
@@ -684,6 +744,7 @@ class SavePage(QWidget):
                 duration=3000,
                 parent=self
             )
+            self._clear_validation()
             self._refresh_save_info()
         else:
             InfoBar.error(

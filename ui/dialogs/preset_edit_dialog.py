@@ -4,15 +4,9 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QPushButton, QAbstractItemView)
 from qfluentwidgets import LineEdit, PrimaryPushButton, PushButton, MessageBox
 
-from core.relic_scoring import POSITIVE_TIERS, NEGATIVE_TIERS, DEFAULT_NEGATIVE_TIERS
+from core.relic_scoring import NEGATIVE_TIERS, DEFAULT_NEGATIVE_TIERS
 from ui.dialogs.official_relic_score_dialog import OfficialRelicScoreDialog
-
-
-TIER_NAMES = {
-    "core": "重要", "secondary": "次要", "bonus": "锦上添花",
-    "unacceptable": "不可接受", "harmful": "很伤", "negligible": "几乎无负面",
-}
-TIER_ORDER = POSITIVE_TIERS + NEGATIVE_TIERS
+from ui.score_grades import POSITIVE_GRADES, NEGATIVE_GRADES, TIER_NAMES, TIER_ORDER
 
 
 class PresetEditDialog(QDialog):
@@ -30,7 +24,9 @@ class PresetEditDialog(QDialog):
         self.preset_data = preset_data or {}
         self.loadout_only = loadout_only
         manager = getattr(parent, 'preset_manager', None)
-        self.screening_only = not loadout_only and getattr(manager, 'screening_only', False) is True
+        # 旧版分级文件也可用于筛选。编辑方式取决于使用场景，不取决于文件格式。
+        self.screening_only = (not loadout_only and manager is not None
+                               and getattr(manager, 'scope', None) != 'loadout')
         self.new_character = new_character
         self.suggested_name = suggested_name
         self.is_general = is_general
@@ -109,30 +105,20 @@ class PresetEditDialog(QDialog):
         elif not self.is_blacklist:
             layout.addWidget(QLabel("先选配装等级，再勾选词条。此分级不改变自动筛选的判定。"))
             self.tier_buttons = {}
-            positive_row = QHBoxLayout()
-            for tier in POSITIVE_TIERS:
-                button = QPushButton(TIER_NAMES[tier])
-                button.setObjectName('tierButton')
-                button.setFixedWidth(120)
-                button.setCheckable(True)
-                button.clicked.connect(lambda checked=False, value=tier: self._switch_tier(value))
-                positive_row.addWidget(button)
-                self.tier_buttons[tier] = button
-            positive_row.addStretch()
-            layout.addLayout(positive_row)
-            if not self.is_blacklist:
-                layout.addWidget(QLabel("配装可将正面词条设为扣分等级；深夜原生负面词条优先显示"))
-                negative_row = QHBoxLayout()
-                for tier in NEGATIVE_TIERS:
-                    button = QPushButton(TIER_NAMES[tier])
+            for grades in (POSITIVE_GRADES, NEGATIVE_GRADES):
+                if grades is NEGATIVE_GRADES:
+                    layout.addWidget(QLabel("C、D、E 为负面等级，也可用于原生正面词条。"))
+                row = QHBoxLayout()
+                for tier, label in grades:
+                    button = QPushButton(label)
                     button.setObjectName('tierButton')
                     button.setFixedWidth(120)
                     button.setCheckable(True)
                     button.clicked.connect(lambda checked=False, value=tier: self._switch_tier(value))
-                    negative_row.addWidget(button)
+                    row.addWidget(button)
                     self.tier_buttons[tier] = button
-                negative_row.addStretch()
-                layout.addLayout(negative_row)
+                row.addStretch()
+                layout.addLayout(row)
             self._update_tier_buttons()
 
         search_row = QHBoxLayout()
@@ -217,7 +203,7 @@ class PresetEditDialog(QDialog):
             label = "有效词条"
         elif self.current_tier in NEGATIVE_TIERS:
             names = list(dict.fromkeys(self.negative_vocabulary + self.positive_vocabulary))
-            label = f"{TIER_NAMES[self.current_tier]}：选择扣分词条"
+            label = f"{TIER_NAMES[self.current_tier]}：选择负面等级词条"
         else:
             names = self.positive_vocabulary + self.negative_vocabulary
             label = f"{TIER_NAMES[self.current_tier]}：选择正面词条"
@@ -335,7 +321,7 @@ class PresetEditDialog(QDialog):
         dialog.resize(720, 520)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel("显示当前勾选的词条及来源" if self.screening_only else
-                                "按重要性从高到低排列；专属预设显示继承与覆盖后的结果"))
+                                "按 S、A、B、C、D、E 排列；专属预设显示继承与覆盖后的结果"))
         selected_list = QListWidget()
         layout.addWidget(selected_list)
 

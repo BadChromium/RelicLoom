@@ -1,4 +1,6 @@
-"""Display-only loadout metrics. These values never enter the solver objective."""
+"""Comparison columns. Configured runs use the same physics as the optimizer.
+The no-goal view retains the historic 3.1.2 reporting API for older callers.
+"""
 import math
 import re
 from pathlib import Path
@@ -7,6 +9,7 @@ from collections import Counter
 from core.loadout_optimizer import _find_preset, _score_map, _is_repeatable, _initial_kind, VAMP
 from core.official_relics import load_official_relics
 from core.relic_scoring import normalize_scoring, normalize_affix_tiers, NEGATIVE_TIERS, POSITIVE_TIERS
+from core.loadout_survival import ELEMENTS
 from core.utils import get_resource_path
 
 
@@ -16,6 +19,15 @@ SURVIVAL_SCENARIOS = {
     'survival_physical_blue': ('物理抗伤／触发蓝泪', {'flat_hp', 'hp', 'mitigation', 'physical_mitigation', 'blue_tear'}),
     'survival_element_blue': ('属性抗伤／触发蓝泪', {'flat_hp', 'hp', 'mitigation', 'element_mitigation', 'blue_tear'}),
 }
+COMBAT_COLUMNS = {
+    'survival_physical': ('稳定物理／等效血量', set()),
+    **{'stable_type_' + k: ('稳定' + k + '／等效血量', set()) for k in ELEMENTS[1:]},
+    'stable_mix': ('指定来伤／等效血量', set()),
+    'mean_guard': ('平均减伤率', set()),
+    'key_survival': ('关键一击／存活率', set()),
+    'mean_survival': ('加权存活率', set()),
+}
+SURVIVAL_KEYS = SURVIVAL_SCENARIOS.keys() | COMBAT_COLUMNS.keys()
 SURVIVAL_TAGS = set().union(*(scopes for _, scopes in SURVIVAL_SCENARIOS.values()))
 
 
@@ -90,7 +102,7 @@ def effect(name):
 
 
 class Metrics:
-    def __init__(self, presets, scoring, normal_id, deep_id, hero=None):
+    def __init__(self, presets, scoring, normal_id, deep_id, hero=None, *, goal=None):
         config = normalize_scoring(scoring)
         self.maps = {}
         self.negative_names = {}
@@ -134,6 +146,15 @@ class Metrics:
         if len(self.survival_scenarios) == 2:
             self.survival_scenarios = {key: (label.replace('未触发蓝泪', '基础'), scopes)
                                        for key, (label, scopes) in self.survival_scenarios.items()}
+
+        self.combat = None
+        if goal is not None:
+            from core.loadout_goals import CombatModel
+            self.combat = CombatModel(self, goal)
+            self.scenarios = self.combat.scenes
+            self.survival_scenarios = dict(COMBAT_COLUMNS)
+            if self.combat.survival.phys == 1:
+                self.survival_scenarios.pop('stable_mix')
 
     def _scenarios(self, names):
         tags = {effect(a)[0] for a in names}
@@ -247,6 +268,38 @@ class Metrics:
                 active.append((name, tag, value))
         if any(name in (VAMP[1], VAMP[2]) for name, _, _ in active):
             active = [a for a in active if a[0] != VAMP[0]]
+        if self.combat is not None:
+            # Grade/whitelist data drives preference and utility only. Reprice
+            # every physical item (including zero-point and negative entries).
+            model = self.combat
+            relics = solution['relics']
+            scenario_values = [model.evaluate(relics, s) for _, s in self.scenarios]
+            risk = model.survival.evaluate(relics)
+            hp = model.cfg['base_hp']
+            survival = {
+                'survival_physical': 100 * (risk['stable']['物理'] / hp - 1),
+                **{'stable_type_' + k: 100 * (risk['stable'][k] / hp - 1) for k in ELEMENTS[1:]},
+                'stable_mix': 100 * (risk['stable_mix'] / hp - 1),
+                'mean_guard': 100 * (1 - risk['mean'] / model.cfg['hit']),
+                'key_survival': 100 * (1 - risk['on']['ko']),
+                'mean_survival': 100 * (1 - risk['ko']),
+            }
+
+            from core.loadout_goals import LOW_ATTACK
+            pending.clear()
+            for relic in relics:
+                for name in relic['affixes']:
+                    if name == LOW_ATTACK or model.survival.term(relic['relic_type'], name):
+                        continue
+                    if effect(name)[0] in ('pending', 'counter_bonus') or name.startswith('出现异常状态量表'):
+                        pending.add(name)
+            return {'damage': [100 * (value['damage'] - 1) for value in scenario_values],
+                    'survival': {k: survival[k] for k in self.survival_scenarios},
+                    'factors': [value['factors'] for value in scenario_values], 'risk': risk,
+                    'functions': sum(t == 'function' for _, t, _ in active),
+                    'negatives': negatives, 'pending': sorted(pending),
+                    'functional_terms': dict(Counter(n for n, t, _ in active if t == 'function')),
+                    'negative_terms': dict(negative_terms), 'active_effects': active}
         damage = [100 * (math.prod(1 + v for _, tag, v in active if tag in scopes) - 1)
                   for _, scopes in self.scenarios]
         base_hp = 1 + sum(v for _, t, v in active if t == 'flat_hp')
@@ -269,51 +322,70 @@ def equivalence_key(solution):
         for r in solution['relics'])))
 
 
+def _comparison(row, columns):
+    """Project each row once. Unknown effects partition automatic comparisons."""
+    m = row['metrics']
+    if columns is None:
+        keys = tuple(sorted(m['survival']))
+        pending = tuple(sorted(n for n, tag, _ in m.get('active_effects', ()) if tag == 'pending'))
+        group = (tuple(m['pending']), pending, keys, len(m['damage']))
+        values = (row['score'], *m['damage'], *(m['survival'][k] for k in keys))
+    else:
+        group = None
+        values = tuple(row['score'] if k == 'score' else m['damage'][k] if isinstance(k, int)
+                       else m['survival'][k] for k in columns
+                       if k == 'score' or isinstance(k, int) or k in SURVIVAL_KEYS)
+
+    # Set inclusion on (name, copy number) preserves multiset ordering.
+    def copies(key):
+        return frozenset((name, i) for name, count in m.get(key, {}).items() for i in range(count))
+    good = copies('functional_terms') if columns is None or 'functions' in columns else frozenset()
+    bad = copies('negative_terms') if columns is None or 'negatives' in columns else frozenset()
+    return group, (good, bad, values)
+
+
+def _better(left, right):
+    good, bad, values = left
+    functions, negatives, other = right
+    if not (good >= functions and bad <= negatives):
+        return False
+    strict = good != functions or bad != negatives
+    for x, y in zip(values, other):
+        if x < y - 1e-8:
+            return False
+        if x > y + 1e-8:
+            strict = True
+    return strict
+
+
 def dominates(better, worse, columns=None):
     """Compare all scenes by default, or an explicit snapshot of selected columns."""
-    a, b = better['metrics'], worse['metrics']
-    if columns is None:
-        if a['pending'] != b['pending']:
-            return False  # Unknown numerical effects must not disappear via automatic pruning.
-        if Counter(n for n,t,_ in a.get('active_effects',[]) if t=='pending') != Counter(n for n,t,_ in b.get('active_effects',[]) if t=='pending'):
-            return False
-        if a['survival'].keys() != b['survival'].keys() or len(a['damage']) != len(b['damage']):
-            return False
-        av = [better['score'], *a['damage'], *a['survival'].values()]
-        bv = [worse['score'], *b['damage'], *(b['survival'][key] for key in a['survival'])]
-    else:
-        def numbers(row):
-            metrics=row['metrics']
-            return [row['score'] if key=='score' else metrics['damage'][key] if isinstance(key,int)
-                    else metrics['survival'][key] for key in columns
-                    if key=='score' or isinstance(key,int) or key in SURVIVAL_SCENARIOS]
-        av, bv = numbers(better), numbers(worse)
-    if len(av) != len(bv) or any(x < y - 1e-8 for x, y in zip(av, bv)):
-        return False
-    af, bf = (a.get('functional_terms', {}), b.get('functional_terms', {})) if columns is None or 'functions' in columns else ({}, {})
-    an, bn = (a.get('negative_terms', {}), b.get('negative_terms', {})) if columns is None or 'negatives' in columns else ({}, {})
-    if any(af.get(n, 0) < count for n, count in bf.items()):
-        return False
-    if any(count > bn.get(n, 0) for n, count in an.items()):
-        return False
-    return any(x > y + 1e-8 for x, y in zip(av, bv)) or af != bf or an != bn
+    key, left = _comparison(better, columns)
+    other, right = _comparison(worse, columns)
+    return key == other and _better(left, right)
 
 
 def pareto_rows(rows, prefix=0, columns=None):
-    """Yield between comparisons so the UI can process input during pruning."""
-    frontier = list(range(prefix))
-    for i in range(prefix, len(rows)):
-        candidate = rows[i]
-        remaining = []; rejected = False
-        for j in frontier:
-            if dominates(rows[j], candidate, columns):
-                rejected = True
-                yield None
-                break
-            if not dominates(candidate, rows[j], columns):
-                remaining.append(j)
-            yield None
-        if not rejected:
-            frontier = remaining + [i]
+    """Resume in arrival order; bound work per UI tick, not the number of rows."""
+    groups = {}
+    for i, row in enumerate(rows):
+        key, candidate = _comparison(row, columns)
+        frontier = groups.setdefault(key, [])
+        if i < prefix:
+            frontier.append((i, candidate))
+        else:
+            removed = []
+            for k, (_, other) in enumerate(frontier):
+                if k and k % 128 == 0:
+                    yield None
+                if _better(other, candidate):
+                    break
+                if _better(candidate, other):
+                    removed.append(k)
+            else:
+                # Do not remove anything if a later comparison rejected this row.
+                for k in reversed(removed):
+                    del frontier[k]
+                frontier.append((i, candidate))
         yield None
-    return frontier
+    return sorted(i for frontier in groups.values() for i, _ in frontier)

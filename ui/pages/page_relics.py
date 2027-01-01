@@ -1,9 +1,11 @@
 """Manual inventory, editable requirements and optimal relic loadouts."""
 import json
 import copy
+import sqlite3
+from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QEvent, QTimer, QSemaphore
+from PySide6.QtCore import Qt, QThread, Signal, QEvent, QTimer, QSemaphore, Slot
 from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QAbstractItemView,
@@ -12,13 +14,30 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                )
 
 from core.official_relics import load_official_relics
+from core.raider_optimizer import STYLES
+from core import wylder_optimizer as wylder
+from ui.components.raider_panel import STARTER, RaiderPanel, RaiderWorker
 from core.relic_inventory import RelicInventory
-from core.loadout_optimizer import load_catalog, optimize
+from core.loadout_optimizer import COLORS, load_catalog, optimize
+from core.loadout_goals import MODES, normalize_goal
+from core.loadout_metrics import Metrics
+from core.loadout_survival import POLICIES
+from ui.dialogs.loadout_goal_dialog import (GoalDialog, factors_text, headline, read_goals,
+                                             risk_lines, route_label, save_goal)
 from core.relic_scoring import POSITIVE_TIERS, normalize_affix_tiers, normalize_scoring
 from ui.task_guard import writes_data
 from core.utils import get_user_data_path, get_resource_path
 from ui.dialogs.optimizer_constraint_dialog import ConstraintGroupDialog, describe_requirement, add_rule_help, show_constraint_details
 from qfluentwidgets import CardWidget, PushButton, PrimaryPushButton, isDarkTheme
+
+
+def _inventory_counts(items):
+    return Counter(item['relic_type'] for item in items
+                   if item.get('relic_type') in ('normal', 'deepnight') and item.get('color') in COLORS.values())
+
+
+def _inventory_summary(counts):
+    return f"普通 {counts['normal']} 件 · 深夜 {counts['deepnight']} 件"
 
 
 def _vocabulary(mode, negative=False):
@@ -211,7 +230,12 @@ class SolveWorker(QThread):
         self.args=args; self.kwargs=kwargs
 
     def run(self):
-        try:self.finished_result.emit(optimize(*self.args,**self.kwargs, cancelled=self.isInterruptionRequested))
+        # 每次计算和翻页都新建 QThread。限制 HiGHS 的内部并行，避免在 Windows
+        # 上反复销毁短期线程时卡住。深度优化仍在独立进程中运行。
+        try:
+            options = {'solver_threads': 1, **self.kwargs}
+            result = optimize(*self.args, **options, cancelled=self.isInterruptionRequested)
+            self.finished_result.emit(result)
         except Exception as exc:self.failed.emit(str(exc))
         finally:
             self.args = ()
@@ -220,26 +244,58 @@ class SolveWorker(QThread):
 
 class DeepSolveWorker(SolveWorker):
     progress = Signal(str)
+    _arrived = Signal(object)
+    _BATCH = 24
 
     def __init__(self, args, kwargs):
         super().__init__(args, kwargs)
-        self.pending = QSemaphore(4)
+        self.pending = QSemaphore(self._BATCH)
+        self._packets = []
+        self._first = True
+        # The QThread object and timer live on the UI thread. Group repaints,
+        # not physical solutions: pagination and cancellation keep one receipt per result.
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._flush)
+        self._arrived.connect(self._receive, Qt.QueuedConnection)
+
+    @Slot(object)
+    def _receive(self, result):
+        if result is not None:
+            self._packets.append(result)
+        if self._first or not result or not result.get('solutions') or len(self._packets) >= self._BATCH:
+            self._first = False
+            self._flush()
+        elif not self._timer.isActive():
+            self._timer.start()
+
+    def _flush(self):
+        self._timer.stop()
+        batch, self._packets = self._packets, []
+        for packet in batch:
+            self.finished_result.emit(packet)
 
     def run(self):
         def publish(result):
             while not self.pending.tryAcquire(1, 100):
                 if self.isInterruptionRequested():
                     raise InterruptedError('搜索已停止，已有结果保留。')
-            self.finished_result.emit(result)
+            self._arrived.emit(result)
+        error = None
         try:
             from core.optimizer_process import run_isolated
             run_isolated(self.args, self.kwargs, self.isInterruptionRequested,
                          publish, self.progress.emit,
                          get_user_data_path('logs/optimizer_resources.jsonl'))
         except Exception as exc:
-            self.failed.emit(str(exc))
+            error = str(exc)
         finally:
+            # Queued before failed/finished even when a child exits mid-batch.
+            self._arrived.emit(None)
             self.args = (); self.kwargs = {}
+        if error is not None:
+            self.failed.emit(error)
 
 
 class LoadoutResultDialog(QDialog):
@@ -250,12 +306,12 @@ class LoadoutResultDialog(QDialog):
         self.setWindowTitle('遗物组合结果')
         self.resize(1540, 840)
         root=QVBoxLayout(self)
-        title=QLabel(f"最优 {result['score']} 分｜备选须达到 {result['min_score']} 分"
-                     f"（最优分的 {round(result['min_ratio']*100)}%）")
-        title.setStyleSheet('font-size:18pt;font-weight:bold;')
+        title = QLabel(headline(result))
+        title.setStyleSheet('font-size:16pt;font-weight:bold;')
+        title.setWordWrap(True)
         root.addWidget(title)
-        note=QLabel('遗物按器皿槽位从左到右排列。每件下方显示它在整套组合中的实际计分；'
-                    '0 分表示该词条在当前流派无效或已由另一件同名词条计分。')
+        note = QLabel((result.get('scene', '') + '　' if result.get('scene') else '') +
+                      '按槽位从左至右。分数是偏好，不是倍率。0 分词条也可能影响伤害或受击。数值为情景估算。')
         note.setWordWrap(True)
         root.addWidget(note)
         scroll=QScrollArea();scroll.setWidgetResizable(True)
@@ -287,6 +343,27 @@ class LoadoutResultDialog(QDialog):
         heading=QLabel(f"{caption}　{solution.get('vessel_name',solution['vessel'])}　总得分 {solution['score']} 分")
         heading.setStyleSheet('font-size:15pt;font-weight:bold;padding:6px;')
         layout.addWidget(heading)
+        if solution.get('combat'):
+            values = solution['combat']
+            r = values['risk']
+            info = QLabel(f"场景 {values['damage']:.4f}×　·　稳定等效血量 {r['stable_mix']:.1f}　·　"
+                          f"关键一击倒地 {r['on']['ko']:.1%}　·　平均承伤 {r['mean']:.1f}　·　"
+                          f"红安定判定 {r['on']['p']:.0%}　·　易伤 {r['curses']} 条"
+                          + (f"（含联动 +{r['bonus']} 分）" if r['bonus'] else ''))
+            info.setStyleSheet('font-weight:bold;color:palette(link);padding:3px;')
+            info.setWordWrap(True)
+            layout.addWidget(info)
+            explain = QPushButton('展开倍率与五类承伤')
+            explain.setCheckable(True)
+            body = QLabel('\n'.join([factors_text(values['factors']), *risk_lines(r)]))
+            body.setTextFormat(Qt.PlainText)
+            body.setWordWrap(True)
+            body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            body.hide()
+            explain.toggled.connect(body.setVisible)
+            explain.toggled.connect(lambda on, w=explain: w.setText('收起计算明细' if on else '展开倍率与五类承伤'))
+            layout.addWidget(explain, 0, Qt.AlignLeft)
+            layout.addWidget(body)
         cards=QHBoxLayout();cards.setSpacing(10)
         for mode,label in (('normal','普通遗物'),('deepnight','深夜遗物')):
             for relic in sorted((r for r in solution['relics'] if r['relic_type']==mode), key=lambda r:r.get('slot_index',0)):
@@ -358,7 +435,24 @@ class RelicPage(QWidget):
         layout.setSpacing(12)
         title=QLabel('遗物管理' if section=='inventory' else '配装优化')
         title.setStyleSheet('font-size:24pt;font-weight:bold')
-        layout.addWidget(title)
+        heading = QHBoxLayout()
+        heading.addWidget(title)
+        heading.addStretch()
+        if section == 'optimizer':
+            self._refresh_after_search = False
+            self._inventory_error = False
+            self.inventory_status = QLabel()
+            self.sync_inventory = PushButton('刷新库存')
+            self.sync_inventory.setToolTip('只读解析存档，选择角色槽位并确认后更新本地库存。不会写入游戏存档。')
+            self.sync_inventory.clicked.connect(self._sync_from_save)
+            heading.addWidget(self.inventory_status)
+            heading.addSpacing(10)
+            heading.addWidget(self.sync_inventory)
+            self.multi_dialog = None
+            self.multi_button = PushButton('多流派配装')
+            self.multi_button.clicked.connect(self._open_selection)
+            heading.addWidget(self.multi_button)
+        layout.addLayout(heading)
         inventory_panel=CardWidget()
         inventory_layout=QVBoxLayout(inventory_panel)
         inventory_layout.setContentsMargins(16,16,16,16)
@@ -370,7 +464,7 @@ class RelicPage(QWidget):
         optimizer_panel.setStyleSheet('QListWidget::item { min-height: 30px; padding: 4px 7px; }')
         layout.addWidget(inventory_panel,1)
         if section=='optimizer':
-            optimizer_scroll=QScrollArea()
+            self.optimizer_scroll = optimizer_scroll = QScrollArea()
             optimizer_scroll.setWidgetResizable(True)
             optimizer_scroll.setFrameShape(QFrame.NoFrame)
             optimizer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -423,7 +517,33 @@ class RelicPage(QWidget):
         self.show_other_builds.setToolTip('允许普通、深夜预设选择其他角色的流派；高脚杯仍按左侧角色匹配。')
         hero_row.addWidget(self.show_other_builds)
         hero_row.addStretch()
+        self.new_build=PushButton('新建流派')
+        self.new_build.clicked.connect(self._create_build)
+        hero_row.addWidget(self.new_build)
+        self.remove_build=PushButton('删除自建流派')
+        self.remove_build.setToolTip('普通和深夜选中同一自建流派时可删除，不能删除内置流派')
+        self.remove_build.clicked.connect(self._remove_build)
+        hero_row.addWidget(self.remove_build)
+        self._prior_hero = None
+        self._manual_raider = False
+        self.raider_switch = PushButton('手动配装', optimizer_panel)
+        self.raider_switch.hide()
+        self.raider_switch.clicked.connect(self._switch_raider)
+        hero_row.addWidget(self.raider_switch)
         select.addLayout(hero_row)
+        optimizer_layout.addLayout(select)
+        self.raider = RaiderPanel(optimizer_panel)
+        self.raider.hide()
+        self.raider.requested.connect(self._raider_start)
+        self.raider.stop_requested.connect(self._stop_deep_search)
+        optimizer_layout.addWidget(self.raider, 1)
+        self.manual_panel = QWidget(optimizer_panel)
+        optimizer_layout.addWidget(self.manual_panel, 1)
+        optimizer_layout = QVBoxLayout(self.manual_panel)
+        optimizer_layout.setContentsMargins(0, 0, 0, 0)
+        optimizer_layout.setSpacing(10)
+        select = QVBoxLayout()
+        select.setSpacing(8)
         self.grade_buttons=[]
         for caption,combo in (('普通流派',self.normal),('深夜流派',self.deep)):
             row=QHBoxLayout()
@@ -436,7 +556,6 @@ class RelicPage(QWidget):
             edit=PushButton('编辑评分',optimizer_panel)
             edit.setToolTip('只修改当前配装流派，不改变商店和仓库的筛选规则')
             edit.clicked.connect(lambda checked=False,m=mode:self._edit_scoring_preset(m))
-            edit.setVisible(getattr(self.presets,'scope',None)=='loadout')
             self.grade_buttons.append(edit)
             row.addWidget(edit)
             select.addLayout(row)
@@ -447,10 +566,32 @@ class RelicPage(QWidget):
         self.deep.currentIndexChanged.connect(self._load_groups)
 
         threshold=QHBoxLayout()
-        threshold.addWidget(QLabel('第二阶段最低分：最优分的'))
+        threshold.setSpacing(7)
+        self.goal_key = None
+        self.goal_path = self.rules_path.with_name('optimizer_goals.json')
+        self.goal_drafts = {}
+        self.goal_cfg = normalize_goal()
+        self.goal_mode = QComboBox()
+        for key, label in MODES.items():
+            self.goal_mode.addItem(label, key)
+        self.goal_mode.setToolTip('综合按分数；极限只列出倍率峰值组合；均衡在峰值的指定比例以上按分数排序。')
+        threshold.addWidget(self.goal_mode)
+        self.threshold_label = QLabel('最低分')
+        threshold.addWidget(self.threshold_label)
         self.ratio=QSpinBox();self.ratio.setRange(0,100);self.ratio.setValue(75)
         self.ratio.setSuffix('%')
         threshold.addWidget(self.ratio)
+        self.ratio.setToolTip('最低综合分占最高分的比例，仅用于综合配装。')
+        self.damage_ratio = QSpinBox()
+        self.damage_ratio.setRange(1, 100)
+        self.damage_ratio.setSuffix('%')
+        self.damage_ratio.setValue(95)
+        self.damage_ratio.setToolTip('入围倍率须达到全局峰值的此比例，不是综合分比例。')
+        self.damage_ratio.hide()
+        threshold.addWidget(self.damage_ratio)
+        self.scene_button = PushButton('场景与生存')
+        self.scene_button.clicked.connect(self._edit_goal)
+        threshold.addWidget(self.scene_button)
         self.optimization_mode=QComboBox()
         self.optimization_mode.addItems(['普通优化', '深度优化'])
         threshold.addWidget(self.optimization_mode)
@@ -466,14 +607,27 @@ class RelicPage(QWidget):
         self.stop_search.clicked.connect(self._stop_deep_search)
         threshold.addWidget(self.stop_search)
         threshold.addStretch()
-        self.solve=PrimaryPushButton('计算最优与达标组合')
-        self.solve.clicked.connect(self._solve)
+        self.solve=PrimaryPushButton('计算配装')
+        self.solve.clicked.connect(self._calculate_from_inventory)
         threshold.addWidget(self.solve)
         optimizer_layout.addLayout(threshold)
 
         conditions_title=QLabel('本次优化的必备条件')
         conditions_title.setStyleSheet('font-size: 13pt; font-weight: bold;')
-        optimizer_layout.addWidget(conditions_title)
+        condition_row = QHBoxLayout()
+        condition_row.addWidget(conditions_title)
+        self.claw = QCheckBox('必带兽爪')
+        self.claw.setToolTip('强制开局生效「出击时，武器祷告改为兽爪」，不替换下方的已有条件。')
+        condition_row.addWidget(self.claw)
+        self.goal_hint = QLabel()
+        self.goal_hint.setWordWrap(True)
+        self.goal_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        condition_row.addWidget(self.goal_hint, 1)
+        optimizer_layout.addLayout(condition_row)
+        self.goal_mode.currentIndexChanged.connect(self._goal_changed)
+        self.damage_ratio.valueChanged.connect(self._goal_changed)
+        self.ratio.valueChanged.connect(self._goal_changed)
+        self.claw.toggled.connect(self._goal_changed)
         add_rule_help(optimizer_layout, self)
         self.group_list=QListWidget();self.group_list.setMinimumHeight(140)
         self.group_list.setSelectionMode(QAbstractItemView.NoSelection)
@@ -481,11 +635,14 @@ class RelicPage(QWidget):
         optimizer_layout.addWidget(self.group_list,1)
         optimizer_layout.addWidget(QLabel('右键条件组所在行可勾选或取消勾选。'))
         buttons=QHBoxLayout()
+        self.group_buttons = []
         for label,handler in (('添加条件组',self._add_group),('编辑选中组',self._edit_group),
                               ('移除选中组',self._remove_group),('查看完整逻辑',self._show_logic)):
             button=PushButton(label);button.clicked.connect(handler);buttons.addWidget(button)
+            self.group_buttons.append(button)
         optimizer_layout.addLayout(buttons)
         self.result_status=QLabel('计算完成后点击下方按钮查看遗物组合。')
+        self.result_status.setWordWrap(True)
         optimizer_layout.addWidget(self.result_status)
         self.view_result=PrimaryPushButton('查看遗物组合')
         self.view_result.setEnabled(False)
@@ -522,8 +679,10 @@ class RelicPage(QWidget):
     def showEvent(self,event):
         super().showEvent(event)
         if self.section=='optimizer':
-            self.items=self.inventory.list_owned()
             self._refresh_preset_choices()
+            self._refresh_loadout_inventory()
+            if self.raider.result and self._raider_changed():
+                self.raider.clear('条件已变化，请重新选择流派。')
         else:
             self.refresh()
 
@@ -557,16 +716,106 @@ class RelicPage(QWidget):
         self.affix_filter=''
         self.refresh()
 
+    def _refresh_loadout_inventory(self):
+        """Only use confirmed, owned rows. Never start a save read merely by opening a page."""
+        if self.worker is not None:
+            self._refresh_after_search = True
+            return False
+        try:
+            items = self.inventory.list_owned()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._clear_inventory_results()
+            self.items = []
+            self._inventory_error = True
+            self.inventory_status.setText('无法读取本地库存')
+            self.result_status.setText(f'库存读取失败：{error}')
+            return False
+        if items != self.items or self._inventory_error:
+            self._inventory_error = False
+            self._clear_inventory_results()
+            self.items = items
+            self._update_inventory_status()
+        # 同一库存切页后仍保留求解失败的具体原因。
+        return True
+
+    def _clear_inventory_results(self):
+        # 行号、分页和深度搜索都绑定旧库存，不能挪到新槽位。
+        self.release_results()
+        self.latest_result = None
+        self.current_page = -1
+        self.page_offset = 0
+        self.deep_search = self.deep_running = self.deep_more = False
+        for button in (self.view_result, self.prev_results, self.next_results):
+            button.setEnabled(False)
+
+    def _update_inventory_status(self):
+        if self._inventory_error:
+            return
+        counts = _inventory_counts(self.items)
+        self.inventory_status.setText('可用库存　' + _inventory_summary(counts) +
+                                      ('　请先刷新库存' if not counts else ''))
+        if self.worker is None and not self.latest_result and not self.deep_dialog:
+            message = self._inventory_problem(counts)
+            if (not message and self._rule_key() == '追踪者|build_W5_fist_normal|build_W5_fist_deepnight'):
+                message = '此处为手动评分。要按钩爪优先级和生存能力推荐，请点上方「一键拳套减伤」。'
+            self.result_status.setText(message or '选择流派后计算，再点击下方按钮查看组合。')
+
+    def _inventory_problem(self, counts):
+        if not counts:
+            if self.items:
+                return '库存中没有类别和颜色均有效的遗物。请核对「遗物管理」中的记录或刷新库存。'
+            return '本地库存为空。请点击「刷新库存」选择存档和角色槽位，或在「遗物管理」中添加遗物。'
+        missing = [f'{label}仅 {counts[mode]} 件' for mode, label, combo in (
+            ('normal', '普通', self.normal), ('deepnight', '深夜', self.deep))
+            if combo.currentData() != 'none' and counts[mode] < 3]
+        if missing:
+            return '、'.join(missing) + '。每个所选类别至少需要 3 件。请刷新库存，或将缺少的类别设为「不优化此类遗物」。'
+        return ''
+
+    def _open_selection(self):
+        if self.multi_dialog is not None or self.worker is not None or not self._refresh_loadout_inventory():
+            return
+        counts = _inventory_counts(self.items)
+        if min(counts['normal'], counts['deepnight']) < 3:
+            message = '多流派配装需要普通、深夜各至少 3 件。请先刷新库存。'
+            self.result_status.setText(message)
+            if self.raider.isVisible():
+                self.raider.clear(message)
+            return
+        from ui.dialogs.loadout_selection_dialog import SelectionDialog
+        self.multi_dialog = SelectionDialog(self)
+        self.multi_dialog.finished.connect(self._selection_closed)
+        self.multi_dialog.open()
+
+    def _selection_closed(self):
+        self.multi_dialog.deleteLater()
+        self.multi_dialog = None
+        self._refresh_loadout_inventory()
+
+    def _calculate_from_inventory(self):
+        if not self._refresh_loadout_inventory():
+            return
+        problem = self._inventory_problem(_inventory_counts(self.items))
+        if problem and not (self.normal.currentData() == self.deep.currentData() == 'none'):
+            self.result_status.setText(problem)
+            return
+        self._solve()
+
     def _sync_from_save(self):
         from core.save_manager import SaveManager
         from core.save_inventory import read_save_inventory
-        path, _ = QFileDialog.getOpenFileName(self, '选择要同步的游戏存档',
-                                              SaveManager.SAVE_DIR_BASE, '游戏存档 (*.sl2 *.co2)')
+        if self.worker is not None:
+            return
+        saves = getattr(self.window(), 'save_page', None)
+        current = saves.get_current_save_path() if saves else ''
+        start = current if current and Path(current).is_file() else SaveManager.SAVE_DIR_BASE
+        path, _ = QFileDialog.getOpenFileName(self, '选择要同步的游戏存档', start, '游戏存档 (*.sl2 *.co2)')
         if not path: return
         try:
             snapshot = read_save_inventory(path)
             slots = snapshot['slots']
-            labels = [f"{s['name'] or '未命名'} · {s['slot']} · {len(s['items'])} 件" for s in slots]
+            labels = [f"{s['name'] or '未命名'} · {s['slot']} · {_inventory_summary(_inventory_counts(s['items']))}"
+                      for s in slots]
             prompt = '存档槽位'
             if snapshot['slot_errors']:
                 prompt = '以下槽位未能读取：\n' + '\n'.join(snapshot['slot_errors']) + '\n\n请选择要同步的槽位'
@@ -576,11 +825,15 @@ class RelicPage(QWidget):
             if slot['errors']:
                 raise ValueError('无法完整映射词条，未修改库存：\n'+'\n'.join(slot['errors'][:12]))
             if QMessageBox.question(self,'同步库存',
-                    f"将当前可用库存替换为所选存档中的 {len(slot['items'])} 件遗物。\n"
-                    '未拥有的官方遗物和存档中不存在的旧记录将不再参与配装。历史记录保留。',
+                    f"{selected}\n将当前可用库存替换为该槽位的 {len(slot['items'])} 件遗物。\n"
+                    '只更新本地库存，不写入游戏存档。未在该槽位的旧记录将不再参与配装，历史记录保留。',
                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes: return
             count = self.inventory.sync_save(snapshot,slot)
-            self.refresh()
+            if self.section == 'optimizer':
+                if not self._refresh_loadout_inventory():
+                    return
+            else:
+                self.refresh()
             QMessageBox.information(self,'同步完成',f'已从存档同步 {count} 件遗物。')
         except Exception as exc:
             QMessageBox.warning(self,'同步失败',str(exc))
@@ -651,9 +904,207 @@ class RelicPage(QWidget):
         self.inventory.delete_owned([self.items[row]['id'] for row in rows])
         self.refresh()
 
+    def _raider_mode(self):
+        """Keep the usual Wylder builds visible until the player explicitly asks for fists."""
+        if self.section != 'optimizer':
+            return
+        hero = self.hero.currentData()
+        if self._prior_hero != hero:
+            self._prior_hero = hero
+            self._manual_raider = hero != '无赖'
+        available = False
+        for key, label in {**STYLES, wylder.STYLE: '拳套减伤'}.items():
+            owner = '追踪者' if key == wylder.STYLE else '无赖'
+            enabled = hero == owner and all(
+                (index := combo.findData(f'build_{key}_{mode}')) >= 0 and
+                combo.itemText(index) == owner + '｜' + label and
+                self.presets.get_dedicated_presets(mode).get(combo.itemData(index), {}).get('id') == combo.itemData(index)
+                for combo, mode in ((self.normal, 'normal'), (self.deep, 'deepnight')))
+            self.raider.buttons[key].setVisible(enabled)
+            available |= enabled
+        quick = available and not self._manual_raider
+        self.raider_switch.setVisible(available)
+        quick_label = '一键拳套减伤' if hero == '追踪者' else '一键减伤'
+        self.raider_switch.setText('手动配装' if quick else quick_label)
+        self.raider_switch.setToolTip(wylder.HOOK_HINT if hero == '追踪者' and not quick else '')
+        self.raider.hook.setVisible(quick and hero == '追踪者')
+        self.raider.hook_label.setVisible(quick and hero == '追踪者')
+        self.raider_switch.setEnabled(self.worker is None)
+        self.raider.setVisible(quick)
+        self.manual_panel.setVisible(not quick)
+        self.show_other_builds.setVisible(not quick)
+        for button in (self.new_build, self.remove_build):
+            button.setVisible(not quick and getattr(self.presets, 'scope', None) == 'loadout')
+
+    def _switch_raider(self):
+        if self.worker is not None:
+            return
+        self._clear_inventory_results()
+        self._manual_raider = not self._manual_raider
+        self._update_build_actions()
+        self._update_inventory_status()
+        self.optimizer_scroll.verticalScrollBar().setValue(0)
+        if not self._manual_raider and self.hero.currentData() == '追踪者':
+            self._raider_start(wylder.STYLE, False)
+
+    def _raider_settings(self):
+        # Use the stored pairing, not the tolerant display parser or an unsaved
+        # manual draft. An invalid group must never turn into an easier search.
+        rules = json.loads(self.rules_path.read_text(encoding='utf-8-sig')) if self.rules_path.exists() else {}
+        if not isinstance(rules, dict):
+            raise ValueError('optimizer_rules.json 必须是按流派保存的必备条件')
+        key = self._rule_key()
+        groups = rules.get(key, [])
+        if not isinstance(groups, list):
+            raise ValueError('该流派的必备条件格式无效')
+        saved = read_goals(self.goal_path).get(key, {})
+        if not isinstance(saved, dict):
+            raise ValueError('该流派的配装目标格式无效')
+        goal = normalize_goal(saved)
+        # 只跟踪这次用到的普通、深夜及通用分级。管理器允许就地编辑，
+        # 快照不能保留同一个字典的引用。
+        grades = [(getattr(self.presets, mode + '_general'),
+                   self.presets.get_dedicated_presets(mode).get(combo.currentData()))
+                  for combo, mode in ((self.normal, 'normal'), (self.deep, 'deepnight'))]
+        from ui.dialogs.loadout_selection_dialog import saved_scoring
+        is_wylder = self.hero.currentData() == '追踪者'
+        scoring = saved_scoring()
+        options = (self.raider.red.isChecked(), self.raider.hook.currentData() if is_wylder else None)
+        return key, groups, goal, scoring, copy.deepcopy(grades), options
+
+    def _raider_changed(self):
+        try:
+            return self._raider_settings() != self._raider_snapshot
+        except (OSError, ValueError):
+            return True
+
+    def _raider_start(self, style, starter):
+        is_wylder = style == wylder.STYLE
+        owner = '追踪者' if is_wylder else '无赖'
+        if (self.worker is not None or self.hero.currentData() != owner
+                or (not is_wylder and style not in STYLES)):
+            return
+        panel = self.raider
+        self._clear_inventory_results()
+        self.optimizer_scroll.verticalScrollBar().setValue(0)
+        if not self._refresh_loadout_inventory():
+            panel.clear(self.result_status.text())
+            return
+        pair = (f'build_{style}_normal', f'build_{style}_deepnight')
+        self._refresh_preset_choices(selection=pair)
+        if (self.normal.currentData(), self.deep.currentData()) != pair or panel.buttons[style].isHidden():
+            panel.clear('配对流派无法使用，请检查配装预设。')
+            return
+        panel.select(style, starter)
+        problem = self._inventory_problem(_inventory_counts(self.items))
+        if problem:
+            panel.failed(problem.split('，或将缺少')[0])
+            return
+        try:
+            self._raider_snapshot = self._raider_settings()
+            _, groups, goal, scoring, _, (red, hook) = self._raider_snapshot
+        except (OSError, ValueError) as exc:
+            panel.failed('无法核对硬条件：' + str(exc))
+            return
+        urn = wylder.STARTER if is_wylder else STARTER
+        cups = [v for v in self.vessels if not starter or v['name_en'] == urn]
+        args = (self.items, cups, self.presets, scoring)
+        options = dict(require_red=red, goal=goal, required_groups=groups)
+        if is_wylder:
+            options['hook'] = hook
+        else:
+            options['fist'] = style == 'R07'
+        self._raider_invalidated = self._raider_stopped = False
+        self.worker = RaiderWorker(copy.deepcopy(args), options, solver=wylder.recommend if is_wylder else None)
+        self.worker.progress.connect(self._raider_progress)
+        self.worker.finished.connect(self._raider_finished)
+        self._update_build_actions()
+        self.solve.setEnabled(False)
+        self.optimization_mode.setEnabled(False)
+        panel.pending(True)
+        panel.status.setText('正在搭配普通与深夜遗物…')
+        self.worker.start()
+
+    def _raider_progress(self, text):
+        if self.sender() is self.worker and not (self._raider_invalidated or self._raider_stopped):
+            self.raider.status.setText(text)
+
+    def _raider_finished(self):
+        worker = self.worker
+        if self.sender() is not worker or not isinstance(worker, RaiderWorker):
+            return
+        self.worker = None
+        worker.deleteLater()
+        self.solve.setEnabled(True)
+        self.optimization_mode.setEnabled(True)
+        self.raider.pending(False)
+        self._update_build_actions()
+        self._refresh_after_search = False
+        # A sync, manual edit or slot change can occur on another page during
+        # calculation. Never render physical row numbers for a different snapshot.
+        before = self.items
+        if not self._refresh_loadout_inventory():
+            self.raider.clear(self.result_status.text())
+        elif self._raider_invalidated or self.items != before or self._raider_changed():
+            self.raider.clear('库存或条件已变化，请重新选择流派。')
+        elif self._raider_stopped:
+            self.raider.clear('已停止推荐。')
+        elif worker.result and worker.result['status'] in ('ready', 'transition'):
+            rows = {item['id']: i for i, item in enumerate(self.items, 1)}
+            self.raider.present(worker.result, rows, starter=self.raider.starter_only)
+        else:
+            message = worker.error or (worker.result or {}).get('message', '未完成推荐。')
+            self.raider.failed(message)
+
+    def _update_build_actions(self):
+        editable = getattr(self.presets, 'scope', None) == 'loadout'
+        ready = editable and self.worker is None
+        if self.section == 'optimizer':
+            self.sync_inventory.setEnabled(self.worker is None)
+            self.multi_button.setEnabled(self.worker is None)
+            for button in self.group_buttons:
+                button.setEnabled(self.worker is None)
+            for control in (self.goal_mode, self.damage_ratio, self.ratio, self.scene_button,
+                            self.claw, self.hero, self.normal, self.deep, self.show_other_builds):
+                control.setEnabled(self.worker is None)
+        for button in (self.new_build, self.remove_build, *self.grade_buttons):
+            button.setVisible(editable)
+            button.setEnabled(ready)
+        self.remove_build.setEnabled(ready and self.presets.is_custom_loadout_pair(
+            self.normal.currentData(), self.deep.currentData()))
+        self._raider_mode()
+
+    @writes_data
+    def _create_build(self):
+        from ui.dialogs.loadout_preset_dialog import LoadoutPresetDialog
+        if self.worker is not None or self.presets.scope != 'loadout':
+            return
+        hero = self.hero.currentData()
+        normal, deep = self.normal.currentData(), self.deep.currentData()
+        dialog = LoadoutPresetDialog(self.presets, hero, normal, deep, self)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            sources = dict(normal_source=normal, deepnight_source=deep) if dialog.copy_scores.isChecked() else {}
+            pair = self.presets.create_loadout_pair(hero, dialog.title_input.text(), **sources)
+            self._refresh_preset_choices(selection=pair)
+        finally:
+            dialog.deleteLater()
+
+    @writes_data
+    def _remove_build(self):
+        normal, deep = self.normal.currentData(), self.deep.currentData()
+        if self.worker is not None or not self.presets.is_custom_loadout_pair(normal, deep):
+            return
+        name = self.normal.currentText()
+        if QMessageBox.question(self, '删除自建流派',
+                                f'删除“{name}”的普通和深夜评分？此操作不能撤销。',
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.presets.delete_loadout_pair(normal, deep)
+            self._refresh_preset_choices()
+
     def refresh_scoring_presets(self):
-        for button in self.grade_buttons:
-            button.setVisible(self.presets.scope=='loadout')
+        self._invalidate_search()
         self._preset_choices_signature=None
         self._refresh_preset_choices()
 
@@ -676,6 +1127,9 @@ class RelicPage(QWidget):
             inherited_negative_tiers=inherited.get('negative_tiers',{}),
             default_negative_tiers=normalize_scoring(settings.get('scoring'))['negative_tiers'],
             exception_vocabulary=_vocabulary(mode,negative=True) if mode=='deepnight' else [])
+        if pid.startswith('build_custom_'):
+            dialog.name_input.setReadOnly(True)
+            dialog.name_input.setToolTip('普通和深夜共用流派名称。要另存为新名称，可新建流派并复制当前评分。')
         try:
             if dialog.exec()!=QDialog.Accepted:return
             scores=dict(affixes=dialog.get_selected_affixes(),affix_tiers=dialog.get_affix_tiers(),
@@ -689,18 +1143,18 @@ class RelicPage(QWidget):
         finally:
             dialog.deleteLater()
 
-    def _refresh_preset_choices(self,*_):
+    def _refresh_preset_choices(self,*_,selection=None):
         hero=self.hero.currentData()
         show_all=self.show_other_builds.isChecked()
         signature=(hero,show_all,tuple(
-            (mode,tuple((pid,p.get('name',''),p.get('is_active',True)) for pid,p in
+            (mode,tuple((pid,p.get('id'),p.get('name',''),p.get('is_active',True)) for pid,p in
                         self.presets.get_dedicated_presets(mode).items()))
             for mode in ('normal','deepnight')))
-        if getattr(self,'_preset_choices_signature',None)==signature:
+        if selection is None and getattr(self,'_preset_choices_signature',None)==signature:
             return
         self._preset_choices_signature=signature
-        for combo,mode in ((self.normal,'normal'),(self.deep,'deepnight')):
-            prior=combo.currentData()
+        prior_ids=selection or (self.normal.currentData(), self.deep.currentData())
+        for combo,mode,prior in ((self.normal,'normal',prior_ids[0]),(self.deep,'deepnight',prior_ids[1])):
             combo.blockSignals(True);combo.clear()
             combo.addItem('不优化此类遗物','none')
             combo.addItem('通用预设','general')
@@ -716,7 +1170,7 @@ class RelicPage(QWidget):
             index=combo.findData(prior)
             if index<0:
                 default=next((pid for pid,preset in self.presets.get_dedicated_presets(mode).items()
-                              if preset.get('name','').startswith(hero+'｜')),None)
+                              if preset.get('is_active',True) and preset.get('name','').startswith(hero+'｜')),None)
                 index=combo.findData(default)
             combo.setCurrentIndex(max(index,0));combo.blockSignals(False)
         self._load_groups()
@@ -725,7 +1179,90 @@ class RelicPage(QWidget):
         return '|'.join((str(self.hero.currentData()),str(self.normal.currentData()),
                          str(self.deep.currentData())))
 
+    def current_goal(self):
+        return dict(self.goal_cfg, mode=self.goal_mode.currentData(),
+                    ratio=self.damage_ratio.value(), beast_claw=self.claw.isChecked())
+
+    def _refresh_goal(self, settings=None):
+        key = self._rule_key()
+        if settings is None and key == self.goal_key:
+            return
+        self.goal_problem = ''
+        if settings is None:
+            try:
+                settings = self.goal_drafts.get(key) or normalize_goal(read_goals(self.goal_path).get(key))
+            except (OSError, ValueError) as exc:
+                self.goal_problem = '场景读取失败，请检查 optimizer_goals.json：' + str(exc)
+                settings = normalize_goal()
+        self.goal_key = key
+        self.goal_cfg = settings
+        controls = self.goal_mode, self.damage_ratio, self.claw
+        for control in controls:
+            control.blockSignals(True)
+        self.goal_mode.setCurrentIndex(self.goal_mode.findData(settings['mode']))
+        self.damage_ratio.setValue(settings['ratio'])
+        self.claw.setVisible(self.hero.currentData() == '复仇者')
+        self.claw.setChecked(settings['beast_claw'])
+        for control in controls:
+            control.blockSignals(False)
+        self._goal_changed()
+
+    def _invalidate_search(self):
+        if isinstance(self.worker, RaiderWorker):
+            self._raider_invalidated = True
+            self.worker.requestInterruption()
+        elif self.raider.style_id:
+            self.raider.clear()
+        if self.worker is None and (self.search_snapshot or self.latest_result or self.deep_dialog):
+            self._clear_inventory_results()
+            self.result_status.setText('条件已变化，请重新计算。')
+
+    def _goal_changed(self, *_):
+        cfg = self.current_goal()
+        if not self.goal_problem:
+            self.goal_drafts[self.goal_key] = cfg
+        self._invalidate_search()
+        mode = cfg['mode']
+        self.ratio.setVisible(mode == 'score')
+        self.damage_ratio.setVisible(mode == 'balanced')
+        self.threshold_label.setText({'score':'最低分', 'peak':'仅峰值', 'balanced':'保留峰值'}[mode])
+        parts = [route_label(cfg), '易伤' + POLICIES[cfg['curse_policy']]]
+        if cfg['ko_max'] < 100:
+            parts.append(f"倒地 ≤ {cfg['ko_max']}%")
+        if cfg['stable_min']:
+            parts.append(f"稳定血量 ≥ {cfg['stable_min']}")
+        self.goal_hint.setText(self.goal_problem or ' · '.join(parts))
+        self.scene_button.setToolTip('修改并保存当前角色与流派的搜索目标、路线、易伤规则和安全线。')
+
+    @staticmethod
+    def _scoring():
+        try:
+            path = Path(get_user_data_path('data/settings.json'))
+            return json.loads(path.read_text(encoding='utf-8')).get('scoring', {})
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    @writes_data
+    def _edit_goal(self):
+        if self.worker is not None:
+            return
+        dialog = None
+        try:
+            metrics = Metrics(self.presets, self._scoring(), self.normal.currentData(),
+                              self.deep.currentData(), self.hero.currentData())
+            dialog = GoalDialog(metrics, self.current_goal(), self)
+            if dialog.exec() == QDialog.Accepted:
+                settings = dialog.values()
+                save_goal(self.goal_path, self._rule_key(), settings)
+                self._refresh_goal(settings)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, '场景未保存', str(exc))
+        finally:
+            if dialog is not None:
+                dialog.deleteLater()
     def _load_groups(self,*_):
+        self._update_build_actions()
+        self._refresh_goal()
         saved=self.rules.get(self._rule_key(),[])
         self.groups=[]
         if isinstance(saved,list):
@@ -735,10 +1272,19 @@ class RelicPage(QWidget):
                 for entry in group:
                     if not isinstance(entry,dict):continue
                     normalized={key:value for key,value in entry.items() if key!='mode'}
-                    marker=(normalized.get('kind'),normalized.get('name'),normalized.get('id'))
+                    kind = normalized.get('kind')
+                    if kind == 'official' and type(normalized.get('id')) is int:
+                        normalized.setdefault('label', '')
+                        marker = (kind, normalized['id'])
+                    elif kind == 'affix' and isinstance(normalized.get('name'), str):
+                        marker = (kind, normalized['name'])
+                    else:
+                        continue
                     unique[marker]=normalized
                 if unique:self.groups.append(list(unique.values()))
         self._render_groups()
+        if self.section == 'optimizer':
+            self._update_inventory_status()
 
     def _render_groups(self):
         self.group_list.clear()
@@ -749,9 +1295,10 @@ class RelicPage(QWidget):
             item.setFlags(item.flags()|Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             self.group_list.addItem(item)
-        if not self.groups:self.group_list.addItem('无必备条件；仅按分数、颜色和槽位求解')
+        if not self.groups:self.group_list.addItem('未添加条件组；仍遵守上方目标和安全线。')
 
     def _save_groups(self):
+        self._invalidate_search()
         self.rules[self._rule_key()]=self.groups
         self.rules_path.write_text(json.dumps(self.rules,ensure_ascii=False,indent=2),encoding='utf-8')
         self._render_groups()
@@ -820,9 +1367,17 @@ class RelicPage(QWidget):
             QMessageBox.information(self,'选择流派','请至少选择普通或深夜流派中的一种。')
             return
         build={'id':'manual','hero':self.hero.currentData()}
-        path=get_user_data_path('data/settings.json')
-        try:settings=json.loads(Path(path).read_text(encoding='utf-8'))
-        except (OSError,ValueError):settings={}
+        if self.goal_problem:
+            self.result_status.setText(self.goal_problem)
+            return
+        scoring = self._scoring()
+        goal = self.current_goal()
+        try:
+            metrics = Metrics(self.presets, scoring, self.normal.currentData(),
+                              self.deep.currentData(), build['hero'], goal=goal)
+        except ValueError as exc:
+            self.result_status.setText('请检查场景与生存：' + str(exc))
+            return
         if self.deep_dialog is not None:
             self.deep_dialog.release()
             self.deep_dialog=None
@@ -830,6 +1385,7 @@ class RelicPage(QWidget):
         self.deep_running=self.deep_search
         self.deep_stop_requested=False
         self.deep_anchor=None
+        self.deep_peak=None
         self.deep_more=self.deep_search
         self.deep_limit_value=self.deep_limit.value()
         self.stop_search.setEnabled(self.deep_search)
@@ -844,20 +1400,18 @@ class RelicPage(QWidget):
         self.result_pages=[]
         self.current_page=-1
         self.prev_results.setEnabled(False)
-        self.result_status.setText('正在证明最优分并寻找前 10 套…')
+        self.result_status.setText('正在求解综合分…' if goal['mode']=='score' else '正在求解所有可用器皿的倍率峰值…')
         args=(build,copy.deepcopy(self.items),self.vessels,copy.deepcopy(self.presets),
-              settings.get('scoring',{}))
+              scoring)
         kwargs={'normal_preset_id':self.normal.currentData(),
                 'deepnight_preset_id':self.deep.currentData(),
                 'required_groups':copy.deepcopy(self.groups),
-                'min_ratio':self.ratio.value()/100,
+                'min_ratio':self.ratio.value()/100, 'goal':goal,
                 'page_size':10, 'time_limit':30}
         self.search_snapshot=(args,kwargs,
                               {item['id']:index for index,item in enumerate(self.items,1)})
         if self.deep_search:
-            from core.loadout_metrics import Metrics
             from ui.dialogs.deep_results import DeepResultsDialog
-            metrics=Metrics(args[3], args[4], kwargs['normal_preset_id'], kwargs['deepnight_preset_id'], build['hero'])
             self.deep_dialog=DeepResultsDialog(metrics, self.search_snapshot[2], LoadoutResultDialog, self)
             self.deep_dialog.stop_requested.connect(self._stop_deep_search)
             self.deep_dialog.resume_requested.connect(self._resume_deep_search)
@@ -876,6 +1430,7 @@ class RelicPage(QWidget):
             self.worker.finished_result.connect(self._show_result)
         self.worker.failed.connect(self._show_error)
         self.worker.finished.connect(self._search_finished)
+        self._update_build_actions()
         self.worker.start()
 
     def _accept_deep_result(self, result):
@@ -899,7 +1454,8 @@ class RelicPage(QWidget):
             return
         args,base_kwargs,_=self.search_snapshot
         kwargs=dict(base_kwargs,excluded_combinations=self.seen_combinations,
-                    anchor_score=self.result_pages[0]['score'])
+                    anchor_score=self.result_pages[0]['score'],
+                    anchor_damage=self.result_pages[0].get('peak_damage'))
         self.pending_next=True
         self.search_error=False
         self.solve.setEnabled(False)
@@ -912,7 +1468,8 @@ class RelicPage(QWidget):
                 or not self.deep_more or self.page_offset>=self.deep_limit.value()):return
         self.deep_limit_value=self.deep_limit.value()
         args,base_kwargs,_=self.search_snapshot
-        kwargs=dict(base_kwargs,excluded_combinations=list(self.seen_combinations),anchor_score=self.deep_anchor)
+        kwargs=dict(base_kwargs,excluded_combinations=list(self.seen_combinations),
+                    anchor_score=self.deep_anchor,anchor_damage=self.deep_peak)
         self.deep_stop_requested=False;self.deep_running=True;self.search_error=False
         self.deep_dialog.prune_reason=None;self.deep_dialog.prune_pending=False
         self.deep_dialog.set_search_state(True)
@@ -938,8 +1495,10 @@ class RelicPage(QWidget):
         self.latest_result=self.result_pages[index]
         count=len(self.latest_result['solutions'])
         start=self.latest_result['page_offset']+1
+        summary = (headline(self.latest_result) if self.latest_result.get('peak_damage') is not None
+                   else f"已证明最优分 {self.latest_result['score']}")
         self.result_status.setText(
-            f"已证明最优分 {self.latest_result['score']}；当前显示第 {start}–{start+count-1} 名。"
+            f"{summary}；当前显示第 {start}–{start+count-1} 名。"
             + ('可继续查找。' if self.result_pages[-1]['has_more'] else '已找完达标方案。'))
         self.view_result.setEnabled(True)
         self.prev_results.setEnabled(index>0)
@@ -950,8 +1509,14 @@ class RelicPage(QWidget):
     def _search_finished(self):
         worker = self.worker
         self.worker = None
+        if hasattr(self, 'new_build'):
+            self._update_build_actions()
         if worker is not None:
             worker.deleteLater()
+        if getattr(self, '_refresh_after_search', False):
+            self._refresh_after_search = False
+            self._refresh_loadout_inventory()
+            self.stop_search.setEnabled(False)
         if getattr(self, 'deep_search', False):
             self.deep_running=False
             self.stop_search.setEnabled(False)
@@ -981,6 +1546,7 @@ class RelicPage(QWidget):
             self.deep_more=bool(result and result.get('has_more'))
             if result and result.get('solutions'):
                 self.deep_anchor=result['score']
+                self.deep_peak=result.get('peak_damage')
                 try:
                     self.deep_dialog.append(result)
                 except Exception as exc:
@@ -996,12 +1562,14 @@ class RelicPage(QWidget):
                   ('达到搜索上限，当前为部分结果；提高上限后可继续搜索。' if at_limit else
                    '后台继续搜索；当前为部分结果。' if self.deep_more and self.deep_running else
                    '搜索已停止，当前为部分结果。' if self.deep_more else '已找完达标方案。'))
+            if not self.page_offset and not self.deep_more:
+                text = '没有可行组合。请检查器皿颜色、必备条件、易伤规则和生存安全线。'
             self.result_status.setText(text)
             self.deep_dialog.status.setText(text)
             return
         if result is None or not result.get('solutions'):
             self.result_status.setText('没有更多达标组合。' if self.pending_next else
-                                       '没有可行组合。请检查库存、器皿颜色和必备条件。')
+                                       '没有可行组合。请检查库存、器皿颜色、必备条件、易伤规则和生存安全线。')
             if self.result_pages:
                 self.result_pages[-1]['has_more']=False
             return
@@ -1034,6 +1602,12 @@ class RelicPage(QWidget):
             self.deep_dialog.status.setText('搜索结束，已完成的结果保留：'+error)
 
     def _stop_deep_search(self):
+        if isinstance(self.worker, RaiderWorker):
+            self._raider_stopped = True
+            self.worker.requestInterruption()
+            self.raider.stop.setEnabled(False)
+            self.raider.status.setText('正在停止推荐…')
+            return
         self.deep_running=False
         self.deep_stop_requested=True
         self.stop_search.setEnabled(False)
@@ -1043,6 +1617,8 @@ class RelicPage(QWidget):
         if self.worker is not None: self.worker.requestInterruption()
 
     def release_results(self):
+        if hasattr(self, 'raider'):
+            self.raider.clear()
         if self.deep_dialog is not None:
             self.deep_dialog.release(); self.deep_dialog=None
         self.search_snapshot=None

@@ -1,4 +1,4 @@
-Relic Loom 1.0.0 · 遗物工坊
+Relic Loom 1.1.0 · 遗物工坊
 Copyright and source information / 版权与源码获取
 
 Relic Loom is an independently maintained modification of NRrelics 3.1.2
@@ -6,13 +6,17 @@ by limbic07 and contributors. The original authors retain their copyrights.
 Relic Loom changes by BadChromium and contributors, 2026-12-28: grouped
 rules, separate screening and loadout presets, foreground startup and
 navigation, transaction checks, packaging, and project identification.
+Changes in v1.1.0 (2027-01-01) include multi-build optimization, Raider and
+Wylder survival recommendations, separate screening defaults, optional
+repository protection, inventory workflows and local task error reports.
 Thanks to the NRrelics authors and contributors. This is not an official
 NRrelics or game release.
 
   Original project: https://github.com/limbic07/NRrelics/tree/3.1.2
   Earlier community version: https://github.com/BadChromium/NRrelics/tree/loom-v1.0.0
   Relic Loom: https://github.com/BadChromium/RelicLoom
-  Corresponding source: https://github.com/BadChromium/RelicLoom/archive/refs/tags/v1.0.0.zip
+  Corresponding source: https://github.com/BadChromium/RelicLoom/archive/refs/tags/v1.1.0.zip
+  Build instructions: https://github.com/BadChromium/RelicLoom/blob/v1.1.0/README.md
 
 Relic Loom is free software: you may redistribute it and/or modify it under
 version 3 of the GNU General Public License (GPL-3.0-only). It is provided
@@ -21,9 +25,9 @@ or FITNESS FOR A PARTICULAR PURPOSE. See LICENSE. This statement concerns
 this distribution, not the licensing of unrelated repositories. Third-party
 works retain their respective copyrights, notices and license terms.
 
-本发行版采用 GNU GPL 第 3 版。完整许可见 LICENSE。源码与构建说明可在上述
-版本链接中获取。下列数据与依赖保留各自的版权及许可，不能据此推断上游整个
-项目的许可。Windows 发行包还在 _internal/licenses/ 及各组件目录中保留许可文本。
+本发行版采用 GNU GPL 第 3 版。完整许可见 LICENSE。请从上方链接下载对应版本的
+源码，构建说明见 README.md。下列数据与依赖保留各自的版权及许可，不能据此推断
+上游整个项目的许可。Windows 发行包还在 _internal/licenses/ 及各组件目录中保留许可文本。
 
 Data and recognition models
 ---------------------------

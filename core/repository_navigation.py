@@ -3,13 +3,28 @@
 import re
 import time
 import unicodedata
+from functools import lru_cache
 
 import cv2
 import numpy as np
 
+from core.error_report import TaskLog
+from core.task_trace import trace_input
+
 
 class NavigationError(RuntimeError):
     """未看清目标、操作中断或游戏窗口状态改变，不能继续输入。"""
+
+
+@lru_cache(maxsize=1)
+def _hub_currency_icon():
+    from core.relic_detector import RelicDetector
+
+    icon = RelicDetector.load_currency_icon()
+    # 常量模板在归一化相关匹配中可能得到满分，不能作为大厅证据。
+    if icon is None or icon.shape != (24, 25) or icon.std() < 12:
+        return None
+    return icon
 
 
 class RepositoryScreen:
@@ -28,8 +43,8 @@ class RepositoryScreen:
     OFFLINE_STATUS = (1746, 949, 1883, 981)
     CONFIRM_HINT = (82, 991, 140, 1033)
     BACK_HINT = (159, 990, 237, 1033)
-    CURRENCY = (1690, 986, 1866, 1035)
-    CURRENCY_ICON = (1677, 1001, 1704, 1026)
+    CURRENCY = (1710, 992, 1872, 1030)  # 只读数字，避免把图标右侧读成首位数字。
+    CURRENCY_ICON = (1674, 995, 1708, 1029)
     RITUAL_REGION = (130, 30, 280, 90)
     LIST_TITLE = (917, 156, 1031, 201)
     ACTIVE_TAB = (135, 122, 662, 156)
@@ -143,6 +158,52 @@ class RepositoryScreen:
                 return 'continue'
         return None
 
+    def ritual_can_close(self, page):
+        """仅在遗物仪式顶层、关闭键明确时允许离开。子面板的 Q 可能是返回。"""
+        if (page not in self.HEROES and page != '卖出') or self.menu() != page:
+            return False
+        if (self.text(self.FILTER_TITLE_REGION) == '筛选' or self.text(self.SORT_TITLE) == '排序'
+                or self._sale_dialog_visible()):
+            return False
+        if page == '卖出':
+            if self.text(self.AMOUNT) != '+0' or not self.text(self.CONFIRM_HINT).endswith('关闭'):
+                return False
+            offset = 0
+        else:
+            if not (self.text(self.CONFIRM_HINT).endswith('确定') and self.text(self.BACK_HINT).endswith('关闭')):
+                return False
+            offset = 95
+        # 角色页先显示 F:确定，卖出页的 Q 在最左。边框可能被 OCR 当作字符；
+        # 只在同一帧微调裁剪边界，不把未读到键名的「关闭」当作 Q。
+        return any(self.text((x + offset, y, right + offset, bottom)) == 'Q:关闭'
+                   for x, y, right, bottom in ((42, 991, 143, 1037), (43, 992, 143, 1036),
+                                               (41, 991, 142, 1038)))
+
+    def _has_hub_currency_icon(self):
+        # 大厅背景和亮度会改变图标的蓝色像素占比。按基准分辨率匹配轮廓。
+        template = _hub_currency_icon()
+        if template is None:
+            return False
+        gray = cv2.cvtColor(self.crop(self.CURRENCY_ICON), cv2.COLOR_BGR2GRAY)
+        icon = cv2.resize(gray, (34, 34))
+        return icon.std() >= 12 and cv2.matchTemplate(icon, template, cv2.TM_CCOEFF_NORMED).max() >= 0.70
+
+    def sell_check_summary(self):
+        """仅解释 menu 已用的 OCR 证据；不补读、不中途更新判断。"""
+        def status(region, expected):
+            if region not in self._texts:
+                return '未读取'
+            value = self._texts[region]
+            if not value:
+                return '空白'
+            matches = value.endswith(expected) if region == self.SELL_HINT else value == expected
+            return '通过' if matches else '不符'
+
+        checks = (('遗物一览', self.LIST_TITLE, '遗物一览'), ('遗物仪式', self.RITUAL_REGION, '遗物仪式'),
+                  ('页签', self.ACTIVE_TAB, '卖出'), ('卖出文字', self.SELL_REGION, '卖出'),
+                  ('卖出提示', self.SELL_HINT, '卖出'))
+        return '，'.join(f'{key}={status(region, expected)}' for key, region, expected in checks)
+
     def menu(self):
         if self.text(self.LIST_TITLE) == '遗物一览':
             if self.text(self.RITUAL_REGION) == '遗物仪式':
@@ -171,9 +232,7 @@ class RepositoryScreen:
             return None
         # 大厅没有常驻地名。货币数字、图标和无菜单提示只允许尝试一次 M；
         # 进入地图后仍需独立验证“圆桌厅堂”和目标行才能按确定。
-        icon = self.crop(self.CURRENCY_ICON).astype(np.int16)
-        blue = (icon[:, :, 0] > 125) & (icon[:, :, 0] - icon[:, :, 2] > 18)
-        if (0.035 <= blue.mean() <= 0.25 and re.fullmatch(r'[0-9]{1,10}', self.text(self.CURRENCY))
+        if (self._has_hub_currency_icon() and re.fullmatch(r'[0-9]{1,10}', self.text(self.CURRENCY))
                 and not re.search(r'[\u4e00-\u9fff]', self.text(self.ACTIVE_TAB) + self.text((0, 986, 410, 1043)))):
             return 'hub'
         return None
@@ -309,26 +368,38 @@ class RepositoryNavigator:
     def _wait(self, accept, message, *, stable=2, timeout=5):
         deadline = time.monotonic() + timeout
         previous, seen = None, 0
-        for _ in range(max(25, int(timeout * 10))):
+        for attempt in range(max(25, int(timeout * 10))):
             self.owner.check_active()
             screen = self.owner.read_screen()
             page = screen.menu()
-            if page == '卖出':
-                self._clean_sell(screen)  # 两帧都必须无待售，不能只看最后一帧。
-            value = accept(screen, page)
+            try:
+                if page == '卖出':
+                    self._clean_sell(screen)  # 两帧都必须无待售，不能只看最后一帧。
+                value = accept(screen, page)
+            except NavigationError:
+                if isinstance(self.log, TaskLog):
+                    self.log.trace.poll(screen, attempt + 1, '安全检查拒绝', page=page or '未识别')
+                raise
             self.owner.check_active()
             if time.monotonic() >= deadline:
+                if isinstance(self.log, TaskLog):
+                    self.log.trace.poll(screen, attempt + 1, '已到时限', page=page or '未识别')
                 break
             seen = (seen + 1 if previous == value else 1) if value else 0
+            if isinstance(self.log, TaskLog):
+                self.log.trace.poll(screen, attempt + 1, f'目标连续通过={seen}/{stable}', page=page or '未识别')
             if seen >= stable:
                 return screen
             previous = value
             time.sleep(0.1)
+        if isinstance(self.log, TaskLog):
+            self.log.trace.event(f'菜单核对超时（上限 {timeout}s）：{message}')
         raise NavigationError(message)
 
     def _key(self, key):
         self.owner.check_active()
-        self.controls.press_key(key, duration=0.25)
+        with trace_input(self.log, key):
+            self.controls.press_key(key, duration=0.25)
 
     def _hover(self, x, y):
         left, top, w, h = self.owner.check_active()
@@ -353,7 +424,10 @@ class RepositoryNavigator:
                 state = page or s.startup()
                 return state if state in allowed else None
 
-            screen = self._wait(accept, '未确认脱机流程或目标画面，已停止，未重复按键', timeout=timeout)
+            message = '未确认脱机流程或目标画面，已停止，未重复按键'
+            if 'hub' in allowed:
+                message += '。若已进入圆桌厅堂，请关闭其他菜单或弹窗，确认右下角暗痕可见后重试。'
+            screen = self._wait(accept, message, timeout=timeout)
             stage = screen.menu() or screen.startup()
             if stage in valid:
                 return screen
@@ -365,8 +439,18 @@ class RepositoryNavigator:
 
     def _open_destination(self, merchant):
         destination = '小壶商人巴萨' if merchant else '遗物仪式'
-        valid = {'merchant'} if merchant else RepositoryScreen.HEROES | {'卖出'}
-        screen = self._start_screen(valid | {'hub', 'map'})
+        ritual = RepositoryScreen.HEROES | {'卖出'}
+        valid = {'merchant'} if merchant else ritual
+        # 出发地不等于目的地；传送后的到达验证仍然只认目标页。
+        screen = self._start_screen(valid | ritual | {'hub', 'map'})
+        if merchant and screen.menu() in ritual:
+            origin = screen.menu()
+            self._wait(lambda s, p: p == origin and s.ritual_can_close(p),
+                       '未确认遗物仪式顶层的 Q:关闭 提示，请先退出子菜单或弹窗，未按 Q')
+            self.log(f'已确认遗物仪式（{origin}）可关闭，按 Q 返回圆桌厅堂…', 'INFO')
+            self._key('q')
+            screen = self._wait(lambda s, p: p == 'hub', '关闭遗物仪式后未确认圆桌厅堂，未重复按 Q，未按 M',
+                                timeout=10)
         if screen.menu() == 'hub':
             # 读档时暗痕从零滚动到余额。页面标识连续相同，不等于大厅加载完成。
             self._wait(lambda s, p: s.text(s.CURRENCY) if p == 'hub' else None,

@@ -21,7 +21,9 @@ from core.ocr_engine import OCREngine
 from core.relic_detector import RELIC_STATE_UNKNOWN, RelicDetector, RELIC_STATE_LIGHT, RELIC_STATE_DARK_F, RELIC_STATE_DARK_FE, RELIC_STATE_DARK_E, RELIC_STATE_DARK_O
 from core.automation import RepositoryFilter
 from core.game_environment import log_brightness_check
-from core.utils import log_debug, DEBUG_ENABLED
+from core.utils import DEBUG_ENABLED
+from core.error_report import TaskLog
+from core.task_trace import trace_input
 
 # 遗物状态中文名称映射
 RELIC_STATE_NAMES = {
@@ -38,6 +40,8 @@ class RepoCleaner:
     """仓库清理控制器"""
 
     _run_settings = None
+    reservations = frozenset()
+    _run_reservations = frozenset()
     _cancelled = None
     pending_sale_amount = 0
 
@@ -110,8 +114,9 @@ class RepoCleaner:
         if not self.is_running or self.is_paused:
             raise NavigationError("用户已停止或暂停")
         self.repository_filter.check_active()
-        if not pydirectinput.press(key):
-            raise NavigationError(f"无法确认按键 {key} 是否送达，已停止，不会重发")
+        with trace_input(getattr(self.repository_filter, '_log', None), key):
+            if not pydirectinput.press(key):
+                raise NavigationError(f"无法确认按键 {key} 是否送达，已停止，不会重发")
 
     def _snapshot_rules(self, mode, require_double):
         """导航前冻结本轮配置；空预设不能让所有遗物都被判为不合格。"""
@@ -137,7 +142,16 @@ class RepoCleaner:
         f = self.repository_filter
         prior = None
         reason = "等待遗物详情稳定"
-        for attempt in range(11):
+        log = getattr(f, '_log', None)
+        limit = 11
+
+        def record(result):
+            if isinstance(log, TaskLog):
+                log.trace.check(self.stats['total_detected'] + 1, attempt + 1, limit,
+                                navigation, check, box, result)
+
+        for attempt in range(limit):
+            check = box = None
             if not self.is_running or self.is_paused:
                 break
             if attempt:
@@ -149,37 +163,47 @@ class RepoCleaner:
                 break
             if image is None:
                 prior, reason = None, "无法获取游戏画面"
+                record(reason)
                 continue
             check = navigation.check(image, self.relic_detector, f.scale_x, f.scale_y,
                                      defer_detail=previous_lines is not None)
             if not check.confirmed:
                 prior, reason = None, check.evidence
-                if attempt == 10:
+                box = getattr(check, 'detected_box', None)
+                record(reason)
+                if attempt == limit - 1:
                     self._record_navigation_check(image, navigation, check)
                 continue
             box = check.detected_box if check.cursor_checked else self.relic_detector.detect_cursor(image)[0]
             if not navigation._cursor_at_expected(box, check.box):
                 prior, reason = None, "未确认当前遗物的高亮框"
+                record(reason)
                 continue
             if not self.stats['total_detected'] and not f.verify_first_card(image, box):
+                record("首格复核失败")
                 raise NavigationError("未确认卖出页首格、筛选数量或待售 +0，未开始清理")
             card = self._observe_card(image, box)
             if sell_header is not None and (card.header.shape != sell_header.shape
                                             or navigation._change(sell_header, card.header) >= 5):
                 if not f.verify_sell_interface(image):
+                    record("页眉变化，卖出页复核失败")
                     return None, "当前画面无法识别为仓库清理的遗物列表"
             count = card.group_count()
             if count is None:
                 prior, reason = None, "词条行与图标不一致，未确认刷新"
+                record(reason)
                 continue
             # 常规右移本身已等待按键返回。相邻两件可以共享任意文字行。
             if (attempt == 0 and navigation.pending_action == "right"
                     and previous_lines is not None and card.has_new_text(previous_lines)):
+                record(f'通过：文字已变 状态={card.state} 组数={count}')
                 return card, None
             # 六行全同时在下一轮固定等 100 ms 再采集。若文字刚切换，
             # 或者光标、保护、网格等发生变化，必须再取得一对一致的画面。
             if prior is not None and prior.agrees(card) and prior.group_count() == count:
+                record(f'通过：连续两帧一致 状态={card.state} 组数={count}')
                 return card, None
+            record(f'{"等待第二帧" if prior is None else "两帧不一致"} 状态={card.state} 组数={count}')
             prior = card
             reason = "光标、保护状态或词条画面未稳定"
         return None, reason
@@ -205,6 +229,7 @@ class RepoCleaner:
         self.matched_relics = []
         self.results = []
         self._run_settings = deepcopy(self.settings)
+        self._run_reservations = frozenset(self.reservations)
         self.repository_filter.settings = self._run_settings
         experimental = bool(self._run_settings.get("experimental_repo_navigation", True))
         self.relic_detector.experimental_navigation = experimental
@@ -218,12 +243,7 @@ class RepoCleaner:
         self._reset_stats()
         self.qualified_relics = []
 
-        # 日志函数
-        def log(message: str, level: str = "INFO"):
-            if log_callback:
-                log_callback(message, level)
-            else:
-                log_debug(f"[{level}] {message}")
+        log = TaskLog("repo", mode, cleaning_mode, self._run_settings, log_callback)
 
         bound = False
         try:
@@ -244,6 +264,7 @@ class RepoCleaner:
             self.ocr_debug_session = create_capture_session(self._run_settings, "repo", mode, log)
             # ===== OCR 自动采集调试代码结束 =====
             general_preset, dedicated_presets, blacklist_preset = self._snapshot_rules(mode, require_double)
+            log.stage = "定位游戏窗口"
             bound = self._prepare_game(log, cancelled)
             if not bound:
                 return
@@ -251,6 +272,7 @@ class RepoCleaner:
             if not self.is_running:
                 return
             log("正在定位卖出页并应用遗物筛选...", "INFO")
+            log.stage = "进入卖出页和筛选"
             if not self.repository_filter.apply_filter(mode):
                 raise NavigationError("未能验证遗物筛选结果，未开始清理")
             if not self.is_running:
@@ -260,6 +282,16 @@ class RepoCleaner:
                     or starting_relic_count != self.repository_filter.filtered_count):
                 raise NavigationError("无法可靠核对筛选后的遗物数量，未开始清理")
             max_relics = min(max_relics or starting_relic_count, starting_relic_count)
+            log.trace.options = (f'实验导航={"开" if experimental else "关"}，筛选数量={starting_relic_count}，'
+                                 f'本轮上限={max_relics}，有效词条门槛={2 if require_double else 3}，'
+                                 f'允许操作收藏={"是" if allow_operate_favorited else "否"}，'
+                                 f'启用专用预设={len(dedicated_presets)}')
+            protection = '关' if self._run_settings.get('protect_role_pairs') is False else '开'
+            count = sum(key[0] == mode for key in self._run_reservations)
+            log.trace.options += f'，角色保底={protection}，本模式配装保护={count}组'
+            if count:
+                log(f'本模式配装保护：{count} 组，命中时跳过，不售出也不切换收藏。', 'INFO')
+            log(f'角色组合保底：{protection}', 'WARNING' if protection == '关' else 'INFO')
             log(f"筛选成功，本次最多检测 {max_relics} 件", "SUCCESS")
             log(f"通用预设: {len((general_preset or {}).get('affixes', []))}条词条", "INFO")
             log(f"专用预设: {len(dedicated_presets)}个", "INFO")
@@ -287,6 +319,7 @@ class RepoCleaner:
                     self.stop_reason = "completed"
                     break
 
+                log.stage = "定位并复核遗物"
                 image = None
                 if recovery_reason:
                     # 人工重新定位无法证明之前的每一项勾选仍然属于本批。
@@ -321,6 +354,7 @@ class RepoCleaner:
                 previous_lines = card.gray
                 self.stats["total_detected"] += 1
                 state_name = RELIC_STATE_NAMES.get(relic_state, relic_state)
+                log.trace.selected = self.stats['total_detected'], state_name
                 log(f"[{self.stats['total_detected']}] 遗物状态: {state_name} (截图及复核:{time.time()-t_start:.3f}s)", "INFO")
                 has_next = max_relics <= 0 or self.stats["total_detected"] < max_relics
 
@@ -329,6 +363,7 @@ class RepoCleaner:
                     relic_state, cleaning_mode, allow_operate_favorited)
 
                 if should_skip:
+                    log.trace.event(f"#{self.stats['total_detected']} {state_name}，按状态跳过，未进行词条匹配，未按选择键")
                     log("跳过该遗物", "INFO")
                     self.stats["skipped"] += 1
                     self._publish_result(mode, None, None, '跳过',
@@ -344,6 +379,7 @@ class RepoCleaner:
 
                 # OCR 使用最后一次通过复核的原图，避免再次截图读到不同的卡片。
                 # ===== OCR 自动采集调试代码：状态、导航与六行 OCR 共用本轮截图 =====
+                log.stage = "词条识别与匹配"
                 ocr_screen = image
                 line_images = card.lines
                 ocr_trace = {} if self.ocr_debug_session else None
@@ -424,7 +460,10 @@ class RepoCleaner:
                     log_match(match_result, self.stats["total_detected"], log)
                 else:
                     log_match(match_result, self.stats["total_detected"], log)
-                    self.stats["unqualified"] += 1
+                    if not match_result.retention_reason:
+                        self.stats["unqualified"] += 1
+                    elif not match_result.reserved:
+                        self.stats['retained'] = self.stats.get('retained', 0) + 1
 
                 if not self.is_running:
                     self._publish_result(mode, ocr_result, match_result,
@@ -438,15 +477,21 @@ class RepoCleaner:
                     continue
                 if not match_result.destructive_action_allowed:
                     self.stats["skipped"] += 1
-                    self._publish_result(mode, ocr_result, match_result,
-                                         '跳过', 'OCR或预设无法确认', log, result_callback)
-                    if has_next:
+                    hold = match_result.retention_reason
+                    action = '保底保留' if hold else '跳过'
+                    if hold and match_result.reserved:
+                        action = '配装保护'
+                        self.stats['reserved'] = self.stats.get('reserved', 0) + 1
+                    self._publish_result(mode, ocr_result, match_result, action,
+                                         hold or 'OCR或预设无法确认', log, result_callback)
+                    if has_next and self.is_running:
                         self._press('right')
                         navigation.expect_next(image, "right")
                     continue
 
                 # 操作执行
                 t_start = time.time()
+                log.stage = "操作复核与执行"
                 pending_before = self.pending_sell_count
                 favorited_before = self.stats["favorited"]
                 try:
@@ -518,9 +563,11 @@ class RepoCleaner:
             if self.stop_reason == "completed" and self.is_running and self.pending_sell_count:
                 if uncertain_sale or cleaning_mode != 'sell':
                     raise NavigationError("清理曾中断，无法核实全部勾选，未自动确认售出")
+                log.stage = "整批售出核对与结算"
                 self._settle_sale(starting_relic_count, log, result_callback)
 
         except CaptureWriteError as exc:
+            log.exception(exc)
             self.is_running = False
             self.stop_reason = "error"
             self.write_error = str(exc)
@@ -528,11 +575,13 @@ class RepoCleaner:
         except Exception as e:
             if self.stop_reason != "manual":
                 self.stop_reason = "error"
+                log.exception(e)
                 log(f"清理过程出错: {e}", "ERROR")
         finally:
             if bound:
                 self.repository_filter.release_game()
             self._run_settings = None
+            self._run_reservations = frozenset()
             self._cancelled = None
             if self.stop_reason is None:
                 self.stop_reason = "manual" if not self.is_running else "error"
@@ -541,7 +590,11 @@ class RepoCleaner:
 
             self.is_running = False
             self.is_paused = False
+            stats = getattr(self, 'stats', {})
+            summary = (f"已检测 {stats.get('total_detected', '未知')} 件，已确认售出 {stats.get('sold', '未知')} 件，"
+                       f"程序标记待售 {self.pending_sell_count} 件，待售金额 {self.pending_sale_amount} 暗痕。")
             self.pending_sell_count = self.pending_sale_amount = 0
+            log.finish(self.stop_reason == "error" or self.write_error, summary)
 
     def _settle_sale(self, count, log, result_callback):
         """仅在核对整批金额、确认框和结算画面后，才把待售记录转为已售出。"""
@@ -577,6 +630,9 @@ class RepoCleaner:
 
     def _wait_for_user(self, reason, stage, notify, log):
         log(reason, "WARNING")
+        if isinstance(log, TaskLog):
+            direct = notify is None or self.repository_filter.started_game is True
+            log.trace.event('定位异常：' + ('直接停止' if direct else '等待人工恢复，限时 15 秒'))
         if notify is None or self.repository_filter.started_game is True:
             self.stop_reason = "error"
             return False
@@ -598,7 +654,12 @@ class RepoCleaner:
 
     def game_in_foreground(self):
         window = self.game_window if self.is_running and self.game_window else self._find_game_window()
-        return window is not None and window == gw.getActiveWindow()
+        active = window is not None and window == gw.getActiveWindow()
+        if not active:
+            log = getattr(getattr(self, 'repository_filter', None), '_log', None)
+            if isinstance(log, TaskLog):
+                log.observe(None)
+        return active
 
     def _recover_navigation(self, navigation, reason, notify, log):
         while self._wait_for_user(reason, "item", notify, log):
@@ -708,16 +769,23 @@ class RepoCleaner:
 
     def _match_affixes(self, ocr_result, general_preset, dedicated_presets,
                       blacklist_preset, require_double, mode="normal"):
+        settings = getattr(self, '_run_settings', None)
+        if settings is None:
+            settings = getattr(self, 'settings', {})
         return match_relic(ocr_result, general_preset, dedicated_presets, blacklist_preset,
                            threshold=2 if require_double else 3, general_fallback="no_active",
-                           mode=mode, screening=True)
+                           mode=mode, screening=True,
+                           protect_pairs=settings.get('protect_role_pairs') is not False,
+                           reservations=getattr(self, '_run_reservations', ()))
 
     def _publish_result(self, mode, observation, match, action,
                         reason, log, callback, action_confirmed=False):
         """Report the screening result without changing the save-synchronized inventory."""
         candidate = (match.best_match or match.candidate_match) if match else None
         affixes = (observation or {}).get('affixes') or []
-        if not observation or not match or not match.destructive_action_allowed:
+        if match and match.retention_reason:
+            decision = '保留'
+        elif not observation or not match or not match.destructive_action_allowed:
             decision = '无法确认'
         elif match.qualified:
             decision = '保留'
@@ -737,6 +805,8 @@ class RepoCleaner:
                                  if match else reason),
         }
         self.results.append(result)
+        if isinstance(log, TaskLog):
+            log.trace.item(result['index'], observation, match, action, result['reason'])
         log(f"#{result['index']}｜有效词条 {result['effective_count']}｜{decision}｜{action}"
             + (f"｜{result['reason']}" if result['reason'] else ''), 'INFO')
         if callback:
@@ -749,12 +819,18 @@ class RepoCleaner:
             raise NavigationError("操作已中断或缺少遗物画面")
         frame = f._capture_game_window()
         if frame is None or not self.is_running or not f.verify_sell_interface(frame):
-            raise NavigationError("操作前无法确认卖出页，已停止")
+            reason = "未取得游戏截图" if frame is None else "页面复核未通过"
+            raise NavigationError(f"操作前无法确认卖出页，已停止（{reason}，本次操作未按键）")
         box, _ = self.relic_detector.detect_cursor(frame, f.scale_x, f.scale_y)
+        log = getattr(f, '_log', None)
+        if isinstance(log, TaskLog):
+            log.trace.event(f'操作前复核：卖出页通过 原框={card.box} 实测={box}')
         if not RepositoryNavigation._cursor_at_expected(box, card.box):
             raise NavigationError("操作前高亮位置已变化，已停止")
         current = self._observe_card(frame, box)
         count = current.group_count()
+        if isinstance(log, TaskLog):
+            log.trace.event(f'保护状态={card.state}→{current.state} 组数={count}')
         if not self.is_running or not card.agrees(current) or count is None or count != card.group_count():
             raise NavigationError("操作前画面、保护状态或词条已变化，已停止")
         return current
@@ -769,6 +845,10 @@ class RepoCleaner:
         self._press('f')  # 游戏会自动移到下一件，不补按右键。
         self.pending_sell_count += 1
         self.pending_sale_amount += price
+        log = getattr(self.repository_filter, '_log', None)
+        if isinstance(log, TaskLog):
+            log.trace.event(f'标记后自动推进（待复核） 单价={price} 待售件数={self.pending_sell_count} '
+                            f'累计={self.pending_sale_amount}')
 
     def _toggle_favorite(self, card, expected):
         """只按一次 2；状态切换后仍须核对原格和词条，不能把另一件当成切换成功。"""
@@ -814,7 +894,7 @@ class RepoCleaner:
             else:
                 # 不合格遗物售出
                 if relic_state == RELIC_STATE_LIGHT:
-                    log("标记售出", "INFO")
+                    log("准备标记售出", "INFO")
                     self._mark_for_sale(card)
                     return False
                 elif relic_state == RELIC_STATE_DARK_F:
@@ -852,7 +932,8 @@ class RepoCleaner:
         log(f"总检测数: {self.stats['total_detected']}", "INFO")
         log(f"合格: {self.stats['qualified']}", "SUCCESS")
         log(f"不合格: {self.stats['unqualified']}", "INFO")
-        log(f"跳过: {self.stats['skipped']}", "INFO")
+        log(f"跳过: {self.stats['skipped']}（其中保底保留 {self.stats.get('retained', 0)} 件，"
+            f"配装保护 {self.stats.get('reserved', 0)} 件）", "INFO")
         log(f"待售（未确认）: {self.pending_sell_count}", "INFO")
         log(f"收藏: {self.stats['favorited']}", "INFO")
         log(f"取消收藏: {self.stats['unfavorited']}", "INFO")

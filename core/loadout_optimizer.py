@@ -347,15 +347,25 @@ def _prefilter_candidates(candidates, vessels, modes, groups):
     return [r for i, r in enumerate(candidates) if i in usable], possible
 
 
+def _minimum_points(score, ratio):
+    # The UI supplies decimal percentages, not approximate cutoffs: a
+    # 55% floor on 100 points must not round up to 56 via binary floats.
+    from decimal import Decimal
+    return math.ceil(int(score) * Decimal(str(ratio))) if score >= 0 else score
+
+
 def optimize(build, relics, vessels, presets, scoring_config, *,
              normal_preset_id=None, deepnight_preset_id=None,
              required_groups=None, min_ratio=0.75, max_alternatives=5,
              time_limit=5, page_size=None, excluded_combinations=(), anchor_score=None,
-             cancelled=None, solution_callback=None, progress=None, solver_threads=None):
-    """Find the optimum and alternatives meeting a fraction of its score.
+             cancelled=None, solution_callback=None, progress=None, solver_threads=1,
+             goal=None, anchor_damage=None):
+    """Search for score, or prove the damage ceiling before ranking eligible sets.
 
     Requirement groups are joined by AND; entries within a group use OR.
     Legacy build requirements do not constrain this search.
+    HiGHS shares a process-wide scheduler. Match the GUI worker's one thread
+    for direct calls. Only the isolated deep worker requests two threads.
     """
     if page_size is None:
         # Keep the legacy return shape while using the same proven K-best search.
@@ -363,22 +373,33 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
             build, relics, vessels, presets, scoring_config,
             normal_preset_id=normal_preset_id, deepnight_preset_id=deepnight_preset_id,
             required_groups=required_groups, min_ratio=min_ratio, time_limit=time_limit,
-            page_size=max(0, max_alternatives) + 1, solver_threads=solver_threads)
+            page_size=max(0, max_alternatives) + 1, solver_threads=solver_threads,
+            goal=goal, anchor_damage=anchor_damage, cancelled=cancelled, progress=progress)
         if not page or not page['solutions']:
             return None
         best, *alternatives = page['solutions']
         return dict(best, alternatives=alternatives, min_ratio=min_ratio,
-                    min_score=page['min_score'], normal_preset_id=normal_preset_id,
+                    min_score=page['min_score'], objective=page['objective'],
+                    peak_damage=page['peak_damage'], damage_floor=page['damage_floor'],
+                    scene=page['scene'], normal_preset_id=normal_preset_id,
                     deepnight_preset_id=deepnight_preset_id)
     if not 0 <= min_ratio <= 1:
         raise ValueError('最低比例须在 0% 到 100% 之间')
     from scipy.optimize import Bounds, LinearConstraint, milp
+    from core.loadout_constraints import CombatRows, LOG_SCALE
+    from core.loadout_goals import CombatModel, CLAW, ALIASES
+    from core.loadout_metrics import Metrics
     from scipy.sparse import csr_matrix, vstack
     groups = required_groups or []
     if not isinstance(groups, list) or any(not isinstance(g, list) or not g for g in groups):
         raise ValueError('必备条件格式无效')
     if any(len({bool(e.get('exclude', False)) for e in g}) != 1 for g in groups):
         raise ValueError('同一条件组不能混合正向和反向条件')
+    if goal is not None:
+        groups = [[dict(e, name=ALIASES[e['name']]) if e.get('kind') == 'affix'
+                   and e.get('name') in ALIASES else e for e in group] for group in groups]
+        relics = (dict(r, affixes=[ALIASES.get(n, n) for n in r['affixes']])
+                  if any(n in ALIASES for n in r.get('affixes', ())) else r for r in relics)
     excluded_entries = [e for g in groups for e in g if e.get('exclude', False)]
     groups = [g for g in groups if not g[0].get('exclude', False)]
     scoring = normalize_scoring(scoring_config)
@@ -430,13 +451,34 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
            for group in groups):
         return None
 
+    model = None
+    if goal is not None:
+        model = CombatModel(Metrics(presets, scoring, normal_preset_id,
+                                    deepnight_preset_id, build['hero']), goal)
+    objective = model.cfg['mode'] if model else 'score'
+    if anchor_damage is not None and (not math.isfinite(anchor_damage) or anchor_damage <= 0):
+        raise ValueError('续搜倍率无效')
+    # Only genuinely per-occurrence points can be pooled by sum. Score caps,
+    # initial overrides, hard conditions and scenario effects stay distinct.
+    direct = {mode: {name: value for name, value in points.items()
+                     if _is_repeatable(mode, name) or value < 0}
+              for mode, points in score_maps.items()}
+    if 'deepnight' in direct:
+        rates = {**scoring['deepnight']['negative'], **scoring['deepnight']['positive']}
+        direct['deepnight'].update({name: rates.get(grade, 0) for name, grade in negatives.items()})
+    from core.loadout_cohorts import Cohorts
+    cohorts = Cohorts(candidates, score_maps, direct, official_scores, groups, model)
+    candidates = cohorts.representatives
     n = len(candidates)
     effects = {}
     required_initials = {entry['name'] for group in groups for entry in group
                          if entry.get('kind') == 'affix' and _initial_kind(entry.get('name', ''))}
+    if model and model.cfg['beast_claw']:
+        required_initials.add(CLAW)
     for i, relic in enumerate(candidates):
         mode = relic['relic_type']
-        for affix in set(relic['affixes']):
+        # Keep MILP column order stable across processes, including tied optima.
+        for affix in dict.fromkeys(relic['affixes']):
             required_initial = affix in required_initials
             if mode == 'deepnight' and affix in negatives and not required_initial:
                 continue
@@ -458,26 +500,36 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
     offset = n + len(effect_keys)
     slot_offset = offset + len(allocations)
     initial_keys = [j for j, (_,name) in enumerate(effect_keys) if _initial_kind(name)]
-    initial_offset = slot_offset + 3*n
-    length = initial_offset + 3*len(initial_keys)
+    # Assignment only depends on mode, colour and the initial effects which
+    # could be selected or block a later slot. Keep x_i per physical relic;
+    # for each interchangeable pool, its selected count equals the number of
+    # occupied positions. The bijection is recovered after solving.
+    initial_names = {effect_keys[j][1] for j in initial_keys}
+    kinds = {_initial_kind(name) for name in initial_names}
+    pools = {}
+    for i, relic in enumerate(candidates):
+        signature = frozenset((kind, name if name in initial_names else None)
+                              for name in relic['affixes']
+                              if (kind := _initial_kind(name)) in kinds)
+        key = relic['relic_type'], relic['color'], signature
+        pools.setdefault(key, []).append(i)
+    members = list(pools.values())
+    pool_of = {i: p for p, group in enumerate(members) for i in group}
+    representatives = [group[0] for group in members]
+    initial_offset = slot_offset + 3*len(pools)
+    combat = CombatRows(initial_offset + 3*len(initial_keys), candidates, model)
+    length = combat.length
     def slot_var(i, position):
-        return slot_offset + 3*i + position
+        return slot_offset + 3*pool_of[i] + position
 
     cost = np.zeros(length)
+    if combat.credit is not None:
+        cost[combat.credit] = -model.cfg['synergy']
     for j, key in enumerate(effect_keys):
         cost[n+j] = -effects[key][0]
     for i, relic in enumerate(candidates):
         mode = relic['relic_type']
-        for affix in relic['affixes']:
-            if _is_repeatable(mode, affix) or (score_maps[mode].get(affix, 0) < 0
-                        and not (mode == 'deepnight' and affix in negatives)):
-                cost[i] -= score_maps[mode].get(affix, 0)
-            if mode == 'deepnight':
-                tier = negatives.get(affix)
-                if tier in scoring['deepnight']['positive']:
-                    cost[i] -= scoring['deepnight']['positive'][tier]
-                elif tier in scoring['deepnight']['negative']:
-                    cost[i] -= scoring['deepnight']['negative'][tier]
+        cost[i] -= sum(direct[mode].get(name, 0) for name in relic['affixes'])
         if mode == 'normal' and str(relic.get('official_id')) in official_scores:
             target = official_scores[str(relic['official_id'])]
             intrinsic = sum(score_maps['normal'].get(a, 0) for a in set(relic['affixes']))
@@ -519,6 +571,12 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
     by_name = {}
     for j, (_, name) in enumerate(effect_keys):
         by_name.setdefault(name, []).append(n+j)
+    if model and model.cfg['beast_claw']:
+        if not by_name.get(CLAW):
+            return None
+        coeff = np.zeros(length)
+        coeff[by_name[CLAW]] = 1
+        add(base_rows, base_lows, base_highs, coeff, 1, 1)
     for indices in by_name.values():
         if len(indices) > 1:
             coeff = np.zeros(length); coeff[indices] = 1
@@ -536,15 +594,15 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
         add(base_rows, base_lows, base_highs, coeff, hi=1)
 
     # A chosen relic occupies one compatible slot; each slot holds one relic.
-    for i in range(n):
-        coeff = np.zeros(length); coeff[i] = -1
-        for pos in range(3): coeff[slot_var(i,pos)] = 1
+    for group in members:
+        coeff = np.zeros(length); coeff[group] = -1
+        for pos in range(3): coeff[slot_var(group[0],pos)] = 1
         add(base_rows, base_lows, base_highs, coeff, 0, 0)
     for mode in active_modes:
         for pos in range(3):
             coeff = np.zeros(length)
-            for i,r in enumerate(candidates):
-                if r['relic_type'] == mode: coeff[slot_var(i,pos)] = 1
+            for i in representatives:
+                if candidates[i]['relic_type'] == mode: coeff[slot_var(i,pos)] = 1
             add(base_rows, base_lows, base_highs, coeff, 1, 1)
     for k,j in enumerate(initial_keys):
         mode,name = effect_keys[j]
@@ -560,7 +618,8 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
             # Any earlier replacement of this kind, even an unscored one, blocks it.
             coeff = np.zeros(length); coeff[z] = 6
             rank = (3 if mode == 'deepnight' else 0) + pos
-            for i,r in enumerate(candidates):
+            for i in representatives:
+                r = candidates[i]
                 if not any(_initial_kind(a)==kind for a in r['affixes']): continue
                 for earlier in range(3):
                     if (3 if r['relic_type']=='deepnight' else 0)+earlier < rank:
@@ -572,27 +631,59 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
             if _initial_kind(effect_keys[j][1])==kind: coeff[n+j]=1
         add(base_rows, base_lows, base_highs, coeff, hi=1)
 
+    for first, following in cohorts.precedences:
+        coeff = np.zeros(length)
+        coeff[first], coeff[following] = 1, -1
+        add(base_rows, base_lows, base_highs, coeff, lo=0)
+    for coefficients, lo, hi in combat.rows:
+        coeff = np.zeros(length)
+        for i, value in coefficients.items():
+            coeff[i] = value
+        add(base_rows, base_lows, base_highs, coeff, lo, hi)
+    damage = np.zeros(length)
+    for i, value in combat.damage.items():
+        damage[i] = value
+    # Integer preference points first. The sum of absolute log coefficients
+    # bounds the difference between ANY two binary assignments; a tie-break
+    # can never compensate for the loss of even a single preference point.
+    ranked = cost if objective == 'score' else cost - damage / (2 * max(1, abs(damage).sum()))
+    damage_floor = None
+
     # Retain immutable constraints and sparse exclusions for this search session.
     base_matrix = vstack(base_rows, format='csc')
     candidate_index = {r['id']: i for i, r in enumerate(candidates)}
     exclusion_rows = {}
     vessel_bounds = {}
+    risk_cuts = []
+    relaxed = None
+    tightened = set()
 
-    def solve_vessel(vessel, excluded=(), minimum=None):
+    def solve_vessel(vessel, excluded=(), minimum=None, *, ceiling=False, pinned=None):
         if cancelled is not None and cancelled():
             raise InterruptedError('搜索已停止，已完成的批次仍可查看。')
-        if progress is not None:
-            progress('正在求解：' + vessel.get('name', vessel['name_en']))
+        if progress is not None and pinned is None:
+            progress(('正在求解倍率上限：' if ceiling else '正在求解：') + vessel.get('name', vessel['name_en']))
         rows = [base_matrix]; lows = list(base_lows); highs = list(base_highs)
         name = vessel['name_en']
         if name not in vessel_bounds:
             upper = np.ones(length)
-            for i,relic in enumerate(candidates):
+            for i in representatives:
+                relic = candidates[i]
                 slots = _slots(vessel['normal_en' if relic['relic_type']=='normal' else 'deep_en'])
                 for pos,color in enumerate(slots):
                     if color != '*' and color != relic['color']: upper[slot_var(i,pos)] = 0
             vessel_bounds[name] = upper
         upper = vessel_bounds[name]
+        if relaxed is not None and name not in tightened:
+            bounds = relaxed.for_vessel(vessel, active_modes)
+            upper[:n] = np.asarray(bounds) >= damage_floor - 1e-10
+            tightened.add(name)
+        lower = 0
+        if pinned is not None:
+            # Verify the same constraints, including effective slot order and
+            # safety. Other candidates are impossible by the count equations.
+            lower = np.zeros(length)
+            lower[list(pinned)] = 1
         for selected_ids in excluded:
             key = frozenset(selected_ids)
             if key not in exclusion_rows:
@@ -602,25 +693,54 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
             rows.append(exclusion_rows[key]); lows.append(-np.inf); highs.append(3 * len(active_modes) - 1)
         if minimum is not None:
             add(rows, lows, highs, cost.copy(), hi=-minimum)
+        if damage_floor is not None:
+            add(rows, lows, highs, damage, lo=LOG_SCALE * math.log(damage_floor) - 1e-9)
         options = {'time_limit': time_limit, 'mip_rel_gap': 0.0}
         if solver_threads is not None:
             options['threads'] = solver_threads
         # SciPy forwards this native HiGHS option, while emitting a warning.
         import warnings
-        with warnings.catch_warnings():
-            warnings.filterwarnings('ignore', message="Unrecognized options detected:.*threads.*", category=RuntimeWarning)
-            result = milp(cost, integrality=np.ones(length), bounds=Bounds(0, upper),
-                          constraints=LinearConstraint(vstack(rows, format='csc'), lows, highs),
-                          options=options)
-        if cancelled is not None and cancelled():
-            raise InterruptedError('搜索已停止，已完成的批次仍可查看。')
-        if result.status == 2:
-            return None
-        if result.status != 0 or result.x is None:
-            raise RuntimeError(f"高脚杯 {vessel['name_en']} 未能证明最优：{result.message}")
+        from time import monotonic
+        deadline = monotonic() + time_limit
+        pending_cuts = risk_cuts
+        while True:
+            for coeff, lo, hi in pending_cuts:
+                add(rows, lows, highs, coeff, lo, hi)
+            options['time_limit'] = max(0, deadline - monotonic())
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', message="Unrecognized options detected:.*threads.*", category=RuntimeWarning)
+                result = milp(-damage if ceiling else ranked, integrality=np.ones(length),
+                              bounds=Bounds(lower, upper),
+                              constraints=LinearConstraint(vstack(rows, format='csc'), lows, highs),
+                              options=options)
+            if cancelled is not None and cancelled():
+                raise InterruptedError('搜索已停止，已完成的批次仍可查看。')
+            if result.status == 2:
+                return None
+            if result.status != 0 or result.x is None:
+                raise RuntimeError(f"高脚杯 {vessel['name_en']} 未能证明最优：{result.message}")
+            pending_cuts = []
+            for coefficients, lo, hi in combat.separate(result.x):
+                coeff = np.zeros(length)
+                for i, value in coefficients.items():
+                    coeff[i] = value
+                pending_cuts.append((coeff, lo, hi))
+            if not pending_cuts:
+                break
+            risk_cuts.extend(pending_cuts)
+            if monotonic() >= deadline:
+                raise RuntimeError('受击安全线尚未完成验证，请调整时间上限。')
         selected_indices = [i for i in range(n) if result.x[i]>0.5]
-        positions = {i:next(pos for pos in range(3) if result.x[slot_var(i,pos)]>0.5)
-                     for i in selected_indices}
+        if ceiling:
+            value = model.evaluate([candidates[i] for i in selected_indices])['damage']
+            if abs(LOG_SCALE * math.log(value) + result.fun) > 1e-6:
+                raise RuntimeError('伤害倍率与模型不一致，已停止搜索')
+            return value
+        positions = {}
+        for group in members:
+            selected_group = [i for i in group if result.x[i] > .5]
+            occupied = [pos for pos in range(3) if result.x[slot_var(group[0], pos)] > .5]
+            positions.update(zip(selected_group, occupied, strict=True))
         display_order = [candidates[i] for i in sorted(selected_indices,
                          key=lambda i:(candidates[i]['relic_type']=='deepnight',positions[i]))]
         breakdown = {i: {affix: 0 for affix in candidates[i]['affixes']}
@@ -633,20 +753,16 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
                           if i in breakdown and candidates[i]['id'] == r['id']), None)
             if owner is not None:
                 breakdown[owner][affix] += effects[(mode, affix)][0]
+        if combat.credit is not None and result.x[combat.credit] > .5:
+            i, name = next((i, a) for i in selected_indices for a in candidates[i]['affixes']
+                           if a in model.survival.active)
+            breakdown[i][name] += model.cfg['synergy']
         selected = []
         for i in selected_indices:
             relic = candidates[i]
             mode = relic['relic_type']
             for affix in relic['affixes']:
-                if _is_repeatable(mode, affix) or (score_maps[mode].get(affix, 0) < 0
-                        and not (mode == 'deepnight' and affix in negatives)):
-                    breakdown[i][affix] += score_maps[mode].get(affix, 0)
-                if mode == 'deepnight':
-                    tier = negatives.get(affix)
-                    if tier in scoring['deepnight']['positive']:
-                        breakdown[i][affix] += scoring['deepnight']['positive'][tier]
-                    elif tier in scoring['deepnight']['negative']:
-                        breakdown[i][affix] += scoring['deepnight']['negative'][tier]
+                breakdown[i][affix] += direct[mode].get(affix, 0)
             if mode == 'normal' and str(relic.get('official_id')) in official_scores:
                 intrinsic = sum(score_maps['normal'].get(a, 0) for a in set(relic['affixes']))
                 adjustments[i] = official_scores[str(relic['official_id'])] - intrinsic
@@ -671,59 +787,126 @@ def optimize(build, relics, vessels, presets, scoring_config, *,
                     item['initial_effect_status'][name] = '生效' if kind not in first_initial else '被左侧覆盖，不计分'
                     first_initial.setdefault(kind,name)
         selected.sort(key=lambda item: (item['relic_type'] == 'deepnight', item['slot_index']))
-        assert sum(item['score_contribution'] for item in selected) == round(-result.fun)
-        return {'score': round(-result.fun), 'vessel': vessel['name_en'],
-                'vessel_name': vessel.get('name', vessel['name_en']),
-                'weapon': '', 'relics': selected, 'status': 'optimal'}
+        points = sum(item['score_contribution'] for item in selected)
+        if points != round(-cost @ result.x):
+            raise RuntimeError('综合分核验失败，已停止搜索')
+        result_row = {'score': points, 'vessel': vessel['name_en'],
+                      'vessel_name': vessel.get('name', vessel['name_en']),
+                      'weapon': '', 'relics': selected, 'status': 'optimal'}
+        if model:
+            values = model.evaluate(selected)
+            if damage_floor is not None and (values['damage'] < damage_floor - 1e-10 or
+                    abs(LOG_SCALE * math.log(values['damage']) - damage @ result.x) > 1e-6):
+                raise RuntimeError('场景倍率未通过复算，已停止搜索')
+            risk = values['risk']
+            earned = (model.cfg['synergy'] if combat.credit is not None
+                      and result.x[combat.credit] > .5 else 0)
+            if risk['bonus'] != earned or not model.survival.permits(risk):
+                raise RuntimeError('受击安全线或联动分复算不一致，已停止搜索')
+            result_row['combat'] = values
+        return result_row
+
+    def metadata():
+        return {'score': anchor_score, 'min_ratio': min_ratio, 'min_score': minimum,
+                'objective': objective, 'peak_damage': anchor_damage,
+                'damage_floor': damage_floor, 'scene': model.scene if model else ''}
 
     if page_size is not None:
         if page_size < 1:
             raise ValueError('每页方案数量须大于零')
         seen = {frozenset(ids) for ids in excluded_combinations}
-        minimum = (math.ceil(anchor_score * min_ratio) if anchor_score is not None
-                   and anchor_score >= 0 else anchor_score)
+        blocked = cohorts.exhausted(seen)
+        minimum = None
+        if objective != 'score':
+            ceilings = {}
+            if anchor_damage is None:
+                # Proof covers all eligible vessels BEFORE page exclusions. Never
+                # lower the threshold on page two or after a stopped worker.
+                for vessel in matching_vessels:
+                    value = solve_vessel(vessel, ceiling=True)
+                    if value is not None:
+                        ceilings[vessel['name_en']] = value
+                if not ceilings:
+                    return None
+                anchor_damage = max(ceilings.values())
+            fraction = 1 if objective == 'peak' else model.cfg['ratio'] / 100
+            damage_floor = anchor_damage * fraction
+            from core.loadout_bounds import DamageBounds
+            must_claw = model.cfg['beast_claw'] or any(
+                all(a.get('kind') == 'affix' and a.get('name') == CLAW for a in group)
+                for group in groups)
+            relaxed = DamageBounds(candidates, model, claw=must_claw)
+            if ceilings:
+                matching_vessels = [v for v in matching_vessels if
+                                    ceilings.get(v['name_en'], 0) >= damage_floor - 1e-12]
+        elif anchor_score is not None:
+            minimum = _minimum_points(anchor_score, min_ratio)
         # 每只器皿始终保留已证明的最高分候选；弹出一套后只需更新该器皿。
-        frontier = {v['name_en']: solve_vessel(v, seen, minimum)
+        frontier = {v['name_en']: solve_vessel(v, blocked, minimum)
                     for v in matching_vessels}
         vessel_by_name = {v['name_en']: v for v in matching_vessels}
+        batches = {}
+
+        def advance(name):
+            vessel = vessel_by_name[name]
+            if page_size >= 32:
+                from core.loadout_batch import ranked_sets, UseMILP
+                if name not in batches:
+                    batches[name] = ranked_sets(
+                        vessel, active_modes, relaxed, damage_floor, vessel_bounds[name],
+                        cohorts, cost[:n], effects, blocked,
+                        lambda ids: solve_vessel(vessel, pinned=ids), cancelled, groups, minimum)
+                if batches[name] is not None:
+                    try:
+                        return next(batches[name], None)
+                    except UseMILP:
+                        # Only fully consumed patterns were blocked. The next
+                        # unrestricted solve still covers every unseen solution.
+                        batches[name] = None
+            return solve_vessel(vessel, blocked, minimum)
         solutions = []
         count = 0
         while count < page_size:
             available = [item for item in frontier.values() if item is not None]
             if not available:
                 break
-            current = max(available, key=lambda item: item['score'])
+            current = max(available, key=lambda item: (
+                item['score'], item['combat']['damage'] if objective != 'score' else 0))
             if anchor_score is None:
                 anchor_score = current['score']
-                minimum = (math.ceil(anchor_score * min_ratio)
-                           if anchor_score >= 0 else anchor_score)
-            if current['score'] < minimum:
+                if objective == 'score':
+                    minimum = _minimum_points(anchor_score, min_ratio)
+            if minimum is not None and current['score'] < minimum:
                 break
             key = frozenset(relic['id'] for relic in current['relics'])
-            if key not in seen:
-                seen.add(key)
-                count += 1
-                if solution_callback is None:
-                    solutions.append(current)
-                else:
-                    # Publish before the next native solve: stop/timeout cannot
-                    # discard already proven solutions from an unfinished batch.
-                    solution_callback({'score': anchor_score, 'min_ratio': min_ratio,
-                        'min_score': minimum, 'solutions': [current], 'has_more': True})
+            if key not in blocked:
+                for solution in cohorts.expand(current, seen, cancelled):
                     if count >= page_size:
-                        return {'score': anchor_score, 'min_ratio': min_ratio,
-                            'min_score': minimum, 'solutions': [], 'has_more': True}
+                        # A real, unconsumed ID combination remains in this pattern.
+                        break
+                    seen.add(frozenset(relic['id'] for relic in solution['relics']))
+                    count += 1
+                    if solution_callback is None:
+                        solutions.append(solution)
+                    else:
+                        # Publish before the next native solve, even for an incomplete batch.
+                        solution_callback({**metadata(), 'solutions': [solution], 'has_more': True})
+                        if count >= page_size:
+                            return {**metadata(), 'solutions': [], 'has_more': True}
+                else:
+                    blocked.add(key)
+                if key not in blocked:
+                    break
             # 同一遗物组可能适配多只器皿；过期的器皿候选再次弹出时也会被跳过。
             name = current['vessel']
-            frontier[name] = solve_vessel(vessel_by_name[name], seen, minimum)
+            frontier[name] = advance(name)
         for name, item in list(frontier.items()):
-            while item is not None and frozenset(r['id'] for r in item['relics']) in seen:
-                item = solve_vessel(vessel_by_name[name], seen, minimum)
+            while item is not None and frozenset(r['id'] for r in item['relics']) in blocked:
+                item = advance(name)
             frontier[name] = item
-        has_more = (any(item is not None and item['score'] >= minimum
+        has_more = (any(item is not None and (minimum is None or item['score'] >= minimum)
                         for item in frontier.values()) if anchor_score is not None else False)
-        return {'score': anchor_score, 'min_ratio': min_ratio, 'min_score': minimum,
-                'solutions': solutions, 'has_more': has_more,
+        return {**metadata(), 'solutions': solutions, 'has_more': has_more,
                 'excluded_combinations': [sorted(ids) for ids in seen] if solution_callback is None else [],
                 'normal_preset_id': normal_preset_id,
                 'deepnight_preset_id': deepnight_preset_id}

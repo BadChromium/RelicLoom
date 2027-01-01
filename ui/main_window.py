@@ -159,46 +159,31 @@ class MainWindow(FluentWindow):
         """初始化页面"""
         from .pages import ShopPage, RepoPage, SavePage, SettingsPage, AboutPage
 
-        # 首次运行保留共享模式；旧版筛选不含分级，配装使用独立评分库。
+        # 商店与仓库可共享筛选规则，配装评分始终独立。
         self.shop_preset_manager, self.repo_preset_manager = PresetManager.for_pages()
         self.preset_manager = self.repo_preset_manager
         self.loadout_preset_manager = PresetManager.for_loadout(
             self.shop_preset_manager, self.repo_preset_manager)
 
-        # 商店筛选
-        self.shop_page = ShopPage(log_manager=self.log_manager, preset_manager=self.shop_preset_manager)
-        self.addSubInterface(
-            self.shop_page,
-            FluentIcon.SHOPPING_CART,
-            "商店筛选",
-            NavigationItemPosition.TOP
-        )
-
-        # 仓库清理
-        self.repo_page = RepoPage(log_manager=self.log_manager, preset_manager=self.repo_preset_manager)
-        self.addSubInterface(
-            self.repo_page,
-            FluentIcon.FOLDER,
-            "仓库清理",
-            NavigationItemPosition.TOP
-        )
-
         from .pages.page_relics import RelicPage
-        self.relic_page = RelicPage(self.preset_manager, 'inventory')
-        self.addSubInterface(self.relic_page, FluentIcon.TILES, "遗物管理",
-                             NavigationItemPosition.TOP)
-        self.loadout_page = RelicPage(self.loadout_preset_manager, 'optimizer')
-        self.addSubInterface(self.loadout_page, FluentIcon.ROBOT, "配装优化",
-                             NavigationItemPosition.TOP)
-
-        # 存档管理
         self.save_page = SavePage()
-        self.addSubInterface(
-            self.save_page,
-            FluentIcon.SAVE,
-            "存档管理",
-            NavigationItemPosition.TOP
-        )
+        self.loadout_page = RelicPage(self.loadout_preset_manager, 'optimizer')
+        self.repo_page = RepoPage(log_manager=self.log_manager, preset_manager=self.repo_preset_manager)
+        self.shop_page = ShopPage(log_manager=self.log_manager, preset_manager=self.shop_preset_manager)
+        self.relic_page = RelicPage(self.preset_manager, 'inventory')
+
+        # 首屏是安全建议，不是前置条件；跳转不会启动任何任务。
+        for page, icon, title in (
+            (self.save_page, FluentIcon.SAVE, "存档管理"),
+            (self.loadout_page, FluentIcon.ROBOT, "配装优化"),
+            (self.repo_page, FluentIcon.FOLDER, "仓库清理"),
+            (self.shop_page, FluentIcon.SHOPPING_CART, "商店筛选"),
+            (self.relic_page, FluentIcon.TILES, "遗物管理"),
+        ):
+            self.addSubInterface(page, icon, title, NavigationItemPosition.TOP)
+        self.save_page.go_loadout.connect(lambda: self.switchTo(self.loadout_page))
+        self.save_page.go_repo.connect(lambda: self.switchTo(self.repo_page))
+        self.save_page.go_shop.connect(lambda: self.switchTo(self.shop_page))
 
         # 设置
         self.settings_page = SettingsPage()
@@ -261,8 +246,6 @@ class MainWindow(FluentWindow):
         self.shop_page.preset_manager = self.shop_preset_manager = shop
         self.repo_page.preset_manager = self.repo_preset_manager = self.preset_manager = repo
         self.relic_page.presets = repo
-        if self.loadout_preset_manager.scope != 'loadout':
-            self.loadout_page.presets = self.loadout_preset_manager = repo
         if self.shop_page.shop_automation:
             self.shop_page.shop_automation.preset_manager = shop
         if self.repo_page.repo_cleaner:
@@ -281,13 +264,6 @@ class MainWindow(FluentWindow):
             independent_loadout=self.loadout_preset_manager.scope == 'loadout')
 
     def _on_presets_changed(self, scope=None):
-        if self.loadout_preset_manager.scope != 'loadout' and (
-                self.repo_preset_manager.screening_only or self.shop_preset_manager.screening_only):
-            self.loadout_preset_manager = PresetManager.for_loadout(
-                self.shop_preset_manager, self.repo_preset_manager)
-            self.loadout_page.presets = self.loadout_preset_manager
-            self._set_preset_targets()
-            self.loadout_page.refresh_scoring_presets()
         if scope == 'loadout':
             self.loadout_page.refresh_scoring_presets()
             return
@@ -342,6 +318,12 @@ class MainWindow(FluentWindow):
             QTimer.singleShot(250, self.close)
             return
         page = getattr(self, 'loadout_page', None)
+        selection = getattr(page, 'multi_dialog', None)
+        if selection is not None and selection.worker is not None:
+            event.ignore()
+            selection.reject()
+            QTimer.singleShot(250, self.close)
+            return
         if page is not None and page.worker is not None:
             event.ignore()
             page._stop_deep_search()

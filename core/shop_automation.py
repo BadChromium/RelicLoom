@@ -18,6 +18,8 @@ from core.shop_results import ShopBatch, ShopCard
 from core.repository_navigation import NavigationError, RepositoryScreen
 from core.ocr_diagnostics import CaptureWriteError, create_capture_session  # OCR 自动采集调试代码
 from core.preset_manager import PresetManager
+from core.error_report import TaskLog
+from core.task_trace import trace_input
 from core.utils import DEBUG_ENABLED, debug_timer, affix_recorder, log_debug
 
 
@@ -163,6 +165,8 @@ class ShopAutomation:
         self.stop_reason = None
         self.write_error = None
         self._cancelled = cancelled
+        self._protect_pairs = self.settings.get('protect_role_pairs') is not False
+        self._prevent_rollback = False
         self._stats_callback = stats_callback
         self._minimum_balance = 0 if sl_mode_enabled and sl_qualified_target > 0 else stop_currency
         self.triple_callback = triple_callback
@@ -179,11 +183,7 @@ class ShopAutomation:
         self.steam_id = steam_id
         self.backup_path = backup_path
 
-        def log(message, level="INFO"):
-            if log_callback:
-                log_callback(message, level)
-            else:
-                log_debug(f"[{level}] {message}")
+        log = TaskLog("shop", mode, version, self.settings, log_callback)
 
         round_timing = None
         try:
@@ -194,17 +194,25 @@ class ShopAutomation:
             if preset_snapshot is None:
                 preset_snapshot = self.prepare_rules(mode, require_double)
             general_preset, dedicated_presets, blacklist_preset = preset_snapshot
+            log.trace.options = (f'有效词条门槛={2 if require_double else 3}，启用专用预设={len(dedicated_presets or [])}，'
+                                 f'SL={"开" if sl_mode_enabled else "关"}')
+            protection = '开' if self._protect_pairs else '关'
+            log.trace.options += f'，角色保底={protection}'
+            log(f'角色组合保底：{protection}', 'INFO' if self._protect_pairs else 'WARNING')
 
             # ===== OCR 自动采集调试代码：每次购买建立独立会话；删除时移除此块及下方标记块 =====
             self.ocr_debug_session = create_capture_session(self.settings, "shop", mode, log)
             # ===== OCR 自动采集调试代码结束 =====
+            log.stage = "定位游戏窗口"
             self._prepare_game(log)
 
+            log.stage = "进入商店"
             # 1. 检测并进入商人界面
             if not self._enter_merchant_interface(log):
                 self.stop_reason = self.stop_reason or "error"
                 return
 
+            log.stage = "定位原石"
             # 2. 首次寻找遗物
             if not self._find_relic(log):
                 log("首次寻找遗物失败", "ERROR")
@@ -214,6 +222,7 @@ class ShopAutomation:
             # 3. 循环购买
             first_purchase = True
             while self.is_running:
+                log.stage = "核对余额和停止条件"
                 round_timing = _ShopRoundTiming(self.settings.get("timing_debug", False))
                 # SL模式：检查合格遗物数量是否达标
                 if self.sl_mode_enabled and self.sl_qualified_target > 0:
@@ -230,8 +239,15 @@ class ShopAutomation:
                     if current_currency < batch_price:
                         if first_purchase:
                             raise NavigationError('本轮尚未购买且暗痕不足十连，已停止，未重复还原存档')
+                        # A retained or uncertain item would be lost on restore even
+                        # though it was never selected for resale.
+                        if self._prevent_rollback:
+                            self.stop_reason = 'protected_relic'
+                            log('本轮有保底或未能确认的遗物，已停止购买，未自动回档。请在游戏中核对。', 'WARNING')
+                            break
                         round_timing = None  # 存档恢复不属于十连购买计时
                         log(f"暗痕不足 ({current_currency} < {batch_price})，合格遗物 {self.stats['qualified']}/{self.sl_qualified_target}，执行存档恢复...", "WARNING")
+                        log.stage = "恢复存档"
                         if not self._execute_sl_operation(log):
                             log("存档恢复操作失败，停止购买", "ERROR")
                             self.stop_reason = self.stop_reason or "error"
@@ -242,6 +258,7 @@ class ShopAutomation:
                         self.stats["sold"] = 0
                         if stats_callback:
                             stats_callback(self.stats.copy())
+                        log.stage = "重新进入商店并定位原石"
                         # 重新进入商人界面
                         if not self._enter_merchant_interface(log):
                             log("SL后无法进入商人界面", "ERROR")
@@ -266,6 +283,7 @@ class ShopAutomation:
                             break
 
                 # 4. 执行购买
+                log.stage = "购买与扣款核对"
                 with round_timing.measure("purchase"):
                     if first_purchase:
                         # 首次购买：点击遗物坐标
@@ -280,6 +298,7 @@ class ShopAutomation:
                     break
 
                 # 5. 处理购买的10个遗物
+                log.stage = "结果页识别与筛选"
                 batch = self._process_purchased_relics(
                     mode, require_double, general_preset, dedicated_presets,
                     blacklist_preset, log, stats_callback, round_timing
@@ -288,6 +307,7 @@ class ShopAutomation:
                 # 6. 完整处理十件后核实结果页，关闭一次并检查到账。
                 if not self.is_running:
                     break
+                log.stage = "结果页结算与到账复核"
                 with round_timing.measure("confirm"):
                     self._settle_results(batch, log)
                 if round_timing.enabled:
@@ -296,6 +316,7 @@ class ShopAutomation:
                 round_timing = None
 
         except CaptureWriteError as exc:
+            log.exception(exc)
             self.is_running = False
             self.stop_reason = "error"
             self.write_error = str(exc)
@@ -303,6 +324,7 @@ class ShopAutomation:
         except Exception as e:
             if self.stop_reason not in ("perfect_relic", "manual"):
                 self.stop_reason = "error"
+                log.exception(e)
                 log(f"购买过程出错: {e}", "ERROR")
         finally:
             if self.stats.get('purchase_pending'):
@@ -320,6 +342,7 @@ class ShopAutomation:
                 self.stop_reason = "manual" if not self.is_running else "error"
             self.is_running = False
             self._cancelled = None
+            self._protect_pairs = None
 
             # 保存调试数据
             if DEBUG_ENABLED:
@@ -339,6 +362,13 @@ class ShopAutomation:
                 # 清空调试数据，为下一次运行做准备
                 debug_timer.clear()
                 affix_recorder.clear()
+
+            summary = (f"已购买 {self.stats['total_purchased']} 件，已确认售出 {self.stats['sold']} 件，"
+                       f"结果页待核实 {self.stats['pending_sale']} 件。")
+            if self.stats.get('retained'):
+                summary += f" 保底保留 {self.stats['retained']} 件，不计入合格数。"
+                log(summary, 'INFO')
+            log.finish(self.stop_reason == "error" or self.write_error, summary)
 
     def stop(self):
         """停止购买"""
@@ -372,8 +402,9 @@ class ShopAutomation:
 
     def _press(self, key):
         self._check_input()
-        if not pydirectinput.press(key):
-            raise NavigationError(f"无法确认按键 {key} 是否送达，已停止，不会重发")
+        with trace_input(getattr(self.repo_filter, '_log', None), key):
+            if not pydirectinput.press(key):
+                raise NavigationError(f"无法确认按键 {key} 是否送达，已停止，不会重发")
 
     def _get_window_offset(self):
         """获取游戏窗口客户区的屏幕坐标偏移"""
@@ -414,7 +445,9 @@ class ShopAutomation:
             raise NavigationError('筛选前遗物或结果页已变化，未执行操作')
         if sell or batch.kept + batch.marked < 9:
             self._check_input()
-            self._press_relic_action('3' if sell else 'right')
+            key = '3' if sell else 'right'
+            with trace_input(getattr(self.repo_filter, '_log', None), key):
+                self._press_relic_action(key)
         batch.advance(card, sell)
         self.stats['pending_sale'] = batch.marked
 
@@ -477,6 +510,8 @@ class ShopAutomation:
         game.wait_for_evidence(lambda s: s.purchase_prompt(product, 10, balance),
                                '未确认十连数量、总价及高亮，未付款')
         expected = balance - RepositoryScreen.batch_price(product)
+        if isinstance(log, TaskLog):
+            log.trace.event(f'购买前余额={balance} 预期扣款后余额={expected}')
         self._check_input()
         self.stats['purchase_pending'] = True
         if self._stats_callback:
@@ -557,6 +592,7 @@ class ShopAutomation:
                 return
             issue = card.ocr_issue(ocr_result, curse_layout) if ocr_result["success"] else "OCR识别失败"
             if issue:
+                self._prevent_rollback = True
                 # ===== OCR 自动采集调试代码：失败样本也保留 =====
                 if self.ocr_debug_session:
                     with timing.measure("debug"):
@@ -566,6 +602,8 @@ class ShopAutomation:
                             {"batch_position": i + 1, "batch_end": self.stats["total_purchased"]})
                 # ===== OCR 自动采集调试代码结束 =====
                 with timing.measure("result"):
+                    if isinstance(log, TaskLog):
+                        log.trace.item(self.stats["total_purchased"] - 10 + i + 1, ocr_result, None, '保留', issue)
                     log(f"{issue}，保留该遗物", "WARNING")
                 with timing.measure("action"):
                     self._apply_result(batch, card, False)
@@ -599,6 +637,15 @@ class ShopAutomation:
                     ocr_result, general_preset, dedicated_presets,
                     blacklist_preset, require_double, mode
                 )
+                if not match_result.destructive_action_allowed or match_result.pair_reason:
+                    self._prevent_rollback = True
+                if match_result.qualified and match_result.pair_reason and self.sl_mode_enabled:
+                    log(f'{match_result.pair_reason}（已计合格，本轮不自动回档）', 'INFO')
+                if isinstance(log, TaskLog):
+                    keep = match_result.qualified or not match_result.destructive_action_allowed
+                    reason = '判定保留' if keep else '判定待售（未确认）'
+                    log.trace.item(self.stats["total_purchased"] - 10 + i + 1, ocr_result,
+                                   match_result, '保底保留' if match_result.retention_reason else reason)
                 triple = self._triple_result(ocr_result, match_result, self.stats["total_purchased"] - 10 + i + 1)
                 if triple and getattr(self, "triple_callback", None):
                     self.triple_callback(triple)
@@ -651,6 +698,8 @@ class ShopAutomation:
                         return
                     action_key = 'right'  # 保留后前往下一遗物
                 elif not match_result.destructive_action_allowed:
+                    if match_result.retention_reason:
+                        self.stats['retained'] = self.stats.get('retained', 0) + 1
                     log_match(match_result, self.stats["total_purchased"] - 10 + i + 1, log)
                     action_key = 'right'
                 else:
@@ -674,9 +723,13 @@ class ShopAutomation:
 
     def _match_affixes(self, ocr_result, general_preset, dedicated_presets,
                        blacklist_preset, require_double, mode="normal"):
+        protect_pairs = getattr(self, '_protect_pairs', None)
+        if protect_pairs is None:
+            protect_pairs = getattr(self, 'settings', {}).get('protect_role_pairs') is not False
         return match_relic(ocr_result, general_preset, dedicated_presets, blacklist_preset,
                            threshold=2 if require_double else 3, general_fallback="always",
-                           mode=mode, screening=True)
+                           mode=mode, screening=True,
+                           protect_pairs=protect_pairs)
 
 
 
@@ -687,7 +740,8 @@ class ShopAutomation:
         Returns:
             True=成功，False=失败
         """
-        if self.stop_reason == "perfect_relic" or not self.is_running:
+        if (self.stop_reason == "perfect_relic" or not self.is_running or
+                getattr(self, '_prevent_rollback', False)):
             return False
 
         if not self.save_manager or not self.steam_id or not self.backup_path:
@@ -760,5 +814,5 @@ class ShopAutomation:
             return None
         return {'index': ordinal, 'affixes': observation.get('affixes', []),
                 'presets': [m.preset_name for m in triples],
-                'decision': ('保留' if match.qualified else
+                'decision': ('保底保留' if match.retention_reason else '保留' if match.qualified else
                              '淘汰' if match.destructive_action_allowed else '无法确认')}

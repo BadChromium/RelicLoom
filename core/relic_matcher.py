@@ -1,6 +1,7 @@
 """Pure shared relic rules. Unknown observations never authorize destruction."""
 from dataclasses import dataclass, field
 from typing import Optional
+import unicodedata
 from core.relic_scoring import (normalize_scoring, normalize_affix_tiers,
                                 normalize_preset_negative_tiers, POSITIVE_TIERS)
 
@@ -9,6 +10,24 @@ from core.relic_scoring import (normalize_scoring, normalize_affix_tiers,
 _GREASE = '涂抹油脂类道具时，能额外提升物理攻击力'
 _LEGACY_GREASE = '涂抹油脂类道具时，能额外提升攻击力'
 _GREASE_NAMES = frozenset((_GREASE, _LEGACY_GREASE))
+# Align with EntryCorrector's complete, ungraded names only. Do not merge +1 or +2.
+_RESERVATION_ALIASES = {_GREASE: _LEGACY_GREASE, '提升对骤死的抵抗力': '提升对死亡的抵抗力'}
+
+
+def reservation_key(mode, names):
+    """Screen-equivalent effects, not a save ID. Keep tiers, curses and multiplicity."""
+    if mode not in ('normal', 'deepnight') or not isinstance(names, (list, tuple)) or not names:
+        raise ValueError('遗物类型或词条缺失，无法加入仓库保护')
+    result = []
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError('词条格式不正确，无法加入仓库保护')
+        name = unicodedata.normalize('NFKC', name.lstrip('\ufeff').split('※', 1)[0])
+        name = ''.join(name.split()).replace(',', '，')
+        if not name:
+            raise ValueError('词条内容为空，无法加入仓库保护')
+        result.append(_RESERVATION_ALIASES.get(name, name))
+    return mode, tuple(sorted(result))
 
 
 def _resolve_effect_names(names, excluded, local):
@@ -53,6 +72,15 @@ class MatchResult:
     uncertainty_reasons: list[str] = field(default_factory=list)
     candidate_match: Optional[PresetMatch] = None
     candidate_failure_reasons: list[str] = field(default_factory=list)
+    pair_reason: str = ''
+    reserved: bool = False
+
+    @property
+    def retention_reason(self):
+        if self.reserved:
+            return '配装保护：本次运行已加入相同模式和词条的组合'
+        # A qualified role pair keeps its normal counters and optional favorite action.
+        return '' if self.qualified else self.pair_reason
 
     @property
     def qualified_matches(self):
@@ -92,7 +120,7 @@ def _active_presets(presets):
 
 def match_relic(observation, general_preset, dedicated_presets, blacklist_preset=None,
                 threshold=2, general_fallback='no_active', scoring_config=None,
-                mode='normal', *, screening=False) -> MatchResult:
+                mode='normal', *, screening=False, protect_pairs=True, reservations=()) -> MatchResult:
     """Fallback: repository=no_active; shop=always (only if no dedicated qualifies).
 
     Automatic screening counts selected native positives regardless of loadout
@@ -274,8 +302,22 @@ def match_relic(observation, general_preset, dedicated_presets, blacklist_preset
             failure.append('分数低于备选线')
         if candidate.blacklist_hits:
             failure.append('命中黑名单')
+    # A safety hold is not a match, a perfect result or an OCR uncertainty.
+    retention = ''
+    if screening and protect_pairs and not reasons:
+        from core.retention import retention_reason
+        retention = retention_reason(mode, positives, all_known, blacklist)
+    reserved = False
+    if screening and reservations and not reasons:
+        # The inventory and screen must describe one complete card. An explicit
+        # reservation vetoes *all* actions, including favorite changes on a match.
+        try:
+            reserved = reservation_key(mode, [a['cleaned_text'] for a in known]) in reservations
+        except ValueError:
+            reasons.append('词条内容无效，无法核对配装保护')
+    allowed = not reasons and not reserved and (bool(qualified) or not retention)
     return MatchResult(bool(qualified), any(m.perfect for m in qualified), best, matches,
-                       unknown_count, not reasons, reasons, candidate, failure)
+                       unknown_count, allowed, reasons, candidate, failure, retention, reserved)
 
 
 def log_match(result, index, log):
@@ -294,6 +336,8 @@ def log_match(result, index, log):
             log('黑名单例外: ' + ('、'.join(match.blacklist_exceptions_used) or '无'), 'INFO')
         if result.perfect:
             log('★★★★★ 检测到完美遗物 ★★★★★', 'SUCCESS')
+    elif result.retention_reason:
+        log(f'[{index}] {result.retention_reason}（不计入合格数）', 'SUCCESS')
     else:
         log(f'[{index}] 不合格遗物', 'INFO')
         for match in result.preset_matches:
